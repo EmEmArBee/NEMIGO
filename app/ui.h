@@ -120,7 +120,7 @@ static int32_t top;                                /* the band being drawn start
 static void box(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c) { cv_rect(x, y - top, w, h, c); }
 static void txt(int32_t x, int32_t y, const char *s, int32_t k, uint16_t c) { text8(x, y - top, s, k, c); }
 static void txt_mid(int32_t x, int32_t w, int32_t y, const char *s, int32_t k, uint16_t c) { txt(x + (w - width8(s, k)) / 2, y, s, k, c); }
-static void panel(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill)
+static void ui_box(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill)
 {
     box(x, y, w, h, CREAM);
     box(x + 2, y + 2, w - 2, h - 2, BLUE);
@@ -176,7 +176,7 @@ static int32_t wave_x(uint32_t at)
 static void draw_wave(int32_t y, int32_t h)
 {
     const slot_t *s = &slots[prm.slot];
-    panel(0, y, 240, h, INK);
+    ui_box(0, y, 240, h, INK);
     int32_t mid = y + h / 2, amp = h / 2 - 6;
     if (!s->d) {
         txt_mid(0, 240, mid - 14, "EMPTY SLOT", 2, LILAC);
@@ -222,7 +222,7 @@ static void draw_slot_bar(int32_t y)
 {
     const slot_t *s = &slots[prm.slot];
     char t[40] = "";
-    panel(0, y, 240, 20, LILAC);
+    ui_box(0, y, 240, 20, LILAC);
     if (plat_ms() < ui.msg_until) {
         cat(t, ui.msg[0]); cat(t, " "); cat(t, ui.msg[1]);
         txt_mid(0, 240, y + 4, t, width8(t, 2) <= 232 ? 2 : 1, INK);
@@ -239,7 +239,7 @@ static void draw_slot_bar(int32_t y)
 static void draw_cells(int32_t y, const char *const *name, char val[4][8])
 {
     for (int i = 0; i < 4; i++) {
-        panel(i * 60, y, 60, 30, LILAC);
+        ui_box(i * 60, y, 60, 30, LILAC);
         txt_mid(i * 60, 60, y + 4, name[i], 1, BLUE);
         txt_mid(i * 60, 60, y + 14, val[i], width8(val[i], 2) <= 56 ? 2 : 1, INK);
     }
@@ -266,7 +266,7 @@ static void draw_main(void)
     draw_slot_bar(58);
     for (int i = 0; i < NSTYLE; i++) {
         int on = i == prm.style;
-        panel(i * 80, 80, 80, 18, on ? BLUE : LILAC);
+        ui_box(i * 80, 80, 80, 18, on ? BLUE : LILAC);
         txt_mid(i * 80, 80, 85, STYLE_N[i], 1, on ? CREAM : INK);
     }
     t[0] = 0;
