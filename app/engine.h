@@ -17,6 +17,7 @@ typedef struct {
     uint8_t glide, attack, release;                /* 0..100 */
     uint8_t mem_n;                                 /* chord memory: notes (0: off), semitones over the key */
     int8_t mem[4];
+    uint8_t theme;                                 /* the screen's colours */
 } param_t;
 static param_t prm;
 
@@ -225,7 +226,7 @@ static void normal_key(const slot_t *s, int note, int down)
     group_start(s, semi, n, (uint8_t)note, legato);
 }
 
-/* F3..F4 minor chords, G4..G5 major, one of each together: the minor key's root, fifth, minor seventh, octave */
+/* F3..F4 minor chords, G4..G5 major (sounding where G3..F4 do), one of each together: the minor key's root, fifth, minor seventh, octave */
 static void chord_key(const slot_t *s, int note, int down)
 {
     if (note == KEY_HOLD) {
@@ -255,7 +256,8 @@ static void chord_key(const slot_t *s, int note, int down)
         semi[0] = 0; semi[1] = k < 13 ? 3.0f : 4.0f; semi[2] = 7;
     }
     chord_root_shown = (uint8_t)root;
-    for (int i = 0; i < n; i++) semi[i] += (float)(root - s->root);
+    int at = root - NOTE_F3 > 13 ? root - 12 : root;   /* the upper keys: the lower keys' octave */
+    for (int i = 0; i < n; i++) semi[i] += (float)(at - s->root);
     group_start(s, semi, n, GATE_KEY, legato);
 }
 

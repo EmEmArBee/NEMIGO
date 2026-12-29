@@ -2,14 +2,44 @@
 /* Screen and controls. Main loop only. */
 #include "font8.h"
 
-#define LILAC RGB(170, 156, 248)
-#define LILAC_D RGB(132, 116, 224)
-#define BLUE RGB(34, 82, 236)
-#define CREAM RGB(252, 246, 232)
-#define INK RGB(22, 20, 40)
-#define LIME RGB(184, 250, 104)
-#define ORANGE RGB(255, 158, 24)
-#define PINK RGB(255, 92, 160)
+/* ---- colour schemes ---- */
+typedef struct {
+    uint16_t bg, rule;                             /* the ground and its stripes */
+    uint16_t acc, on_acc;                          /* highlighted blocks and the text on them */
+    uint16_t frame, text, label;                   /* boxes' light edge; text and small labels on the ground */
+    uint16_t strip, strip_text, dim;               /* the status line */
+    uint16_t wave_bg, wave, slice, cursor;
+} theme_t;
+#define NTHEME 6
+static const char *const THEME_N[NTHEME] = {"NEMIGO", "ASFALTO", "AMBER", "GAMEBOY", "WORKBENCH", "SYNTHWAVE"};
+static const theme_t THEME[NTHEME] = {
+    {RGB(170, 156, 248), RGB(132, 116, 224), RGB(34, 82, 236), RGB(252, 246, 232),
+     RGB(252, 246, 232), RGB(22, 20, 40), RGB(34, 82, 236),
+     RGB(252, 246, 232), RGB(34, 82, 236), RGB(132, 116, 224),
+     RGB(22, 20, 40), RGB(184, 250, 104), RGB(255, 158, 24), RGB(255, 92, 160)},
+    /* Jungle Breaker's ASFALTO: road yellow on asphalt grey */
+    {RGB(52, 52, 52), RGB(70, 70, 70), RGB(254, 210, 2), RGB(24, 24, 26),
+     RGB(142, 142, 142), RGB(245, 245, 240), RGB(223, 255, 24),
+     RGB(24, 24, 26), RGB(254, 210, 2), RGB(142, 142, 142),
+     RGB(24, 24, 26), RGB(254, 210, 2), RGB(142, 142, 142), RGB(223, 255, 24)},
+    {RGB(24, 14, 0), RGB(48, 30, 0), RGB(255, 176, 0), RGB(24, 14, 0),
+     RGB(150, 96, 0), RGB(255, 204, 96), RGB(255, 176, 0),
+     RGB(48, 30, 0), RGB(255, 204, 96), RGB(150, 96, 0),
+     RGB(10, 6, 0), RGB(255, 176, 0), RGB(150, 96, 0), RGB(255, 244, 200)},
+    {RGB(155, 188, 15), RGB(139, 172, 15), RGB(48, 98, 48), RGB(215, 232, 140),
+     RGB(215, 232, 140), RGB(15, 56, 15), RGB(15, 56, 15),
+     RGB(215, 232, 140), RGB(15, 56, 15), RGB(100, 130, 40),
+     RGB(15, 56, 15), RGB(155, 188, 15), RGB(90, 140, 50), RGB(215, 232, 140)},
+    {RGB(0, 85, 170), RGB(0, 68, 140), RGB(255, 136, 0), RGB(0, 0, 0),
+     RGB(255, 255, 255), RGB(255, 255, 255), RGB(255, 190, 90),
+     RGB(255, 255, 255), RGB(0, 85, 170), RGB(120, 150, 190),
+     RGB(0, 0, 34), RGB(255, 255, 255), RGB(255, 136, 0), RGB(90, 220, 255)},
+    {RGB(44, 22, 82), RGB(64, 36, 112), RGB(255, 46, 170), RGB(20, 8, 44),
+     RGB(186, 160, 226), RGB(255, 214, 236), RGB(40, 236, 255),
+     RGB(20, 8, 44), RGB(40, 236, 255), RGB(130, 100, 180),
+     RGB(20, 8, 44), RGB(40, 236, 255), RGB(150, 90, 200), RGB(255, 46, 170)},
+};
+#define TH (&THEME[prm.theme < NTHEME ? prm.theme : 0])
 
 enum { SCR_MAIN, SCR_SLICE, SCR_MENU };
 static struct {
@@ -53,9 +83,9 @@ void app_say(const char *a, const char *b)
 
 /* ---- the menu ---- */
 enum { M_STYLE, M_VOICES, M_GLMODE, M_GLIDE, M_KEYMODE, M_RELKEY, M_QUANT, M_ATTACK, M_RELEASE, M_LOOP, M_LOOPAT,
-       M_ROOT, M_BARS, M_INTERP, NMENU };
+       M_ROOT, M_BARS, M_INTERP, M_THEME, NMENU };
 static const char *const M_NAME[NMENU] = {"STYLE", "VOICES", "SLIDE", "SLIDE TIME", "LOOP KEYS", "ON RELEASE",
-    "QUANTIZE", "ATTACK", "RELEASE", "SAMPLE LOOP", "LOOP POINT", "ROOT", "BARS", "INTERPOLATE"};
+    "QUANTIZE", "ATTACK", "RELEASE", "SAMPLE LOOP", "LOOP POINT", "ROOT", "BARS", "INTERPOLATE", "COLORS"};
 static const char *const STYLE_N[NSTYLE] = {"LOOP", "NORMAL", "CHORDS"};
 
 static void menu_value(uint32_t m, char *t)
@@ -79,6 +109,7 @@ static void menu_value(uint32_t m, char *t)
     case M_ROOT: cat_note(t, s->root); break;
     case M_BARS: cat_int(t, s->bars); break;
     case M_INTERP: cat(t, prm.interp ? "ON" : "OFF"); break;
+    case M_THEME: cat(t, THEME_N[prm.theme]); break;
     }
 }
 
@@ -110,6 +141,7 @@ static void menu_turn(uint32_t m, int32_t d)
     case M_ROOT: STEP(s->root, 24, 96); break;
     case M_BARS: STEP(s->bars, 1, 16); break;
     case M_INTERP: STEP(prm.interp, 0, 1); break;
+    case M_THEME: STEP(prm.theme, 0, NTHEME - 1); break;
     }
 #undef STEP
     ui.dirty = 1;
@@ -122,30 +154,30 @@ static void txt(int32_t x, int32_t y, const char *s, int32_t k, uint16_t c) { te
 static void txt_mid(int32_t x, int32_t w, int32_t y, const char *s, int32_t k, uint16_t c) { txt(x + (w - width8(s, k)) / 2, y, s, k, c); }
 static void ui_box(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill)
 {
-    box(x, y, w, h, CREAM);
-    box(x + 2, y + 2, w - 2, h - 2, BLUE);
+    box(x, y, w, h, TH->frame);
+    box(x + 2, y + 2, w - 2, h - 2, TH->acc);
     box(x + 2, y + 2, w - 4, h - 4, fill);
 }
 
 static void floppy(int32_t x, int32_t y)           /* a 3.5" disk, 30 x 32 */
 {
-    box(x, y, 30, 32, INK);
-    box(x + 2, y + 2, 26, 28, BLUE);
-    box(x + 7, y + 2, 16, 11, CREAM);
-    box(x + 16, y + 4, 4, 7, INK);
-    box(x + 5, y + 17, 20, 13, CREAM);
-    for (int i = 0; i < 3; i++) box(x + 8, y + 20 + 3 * i, 14, 1, LILAC_D);
+    box(x, y, 30, 32, TH->wave_bg);
+    box(x + 2, y + 2, 26, 28, TH->acc);
+    box(x + 7, y + 2, 16, 11, TH->frame);
+    box(x + 16, y + 4, 4, 7, TH->wave_bg);
+    box(x + 5, y + 17, 20, 13, TH->frame);
+    for (int i = 0; i < 3; i++) box(x + 8, y + 20 + 3 * i, 14, 1, TH->wave_bg);
 }
 
 static void draw_logo(int32_t y)
 {
-    txt(12, y + 7, LOGO_TOP, 4, INK);
-    txt(10, y + 5, LOGO_TOP, 4, BLUE);
-    txt(9, y + 4, LOGO_TOP, 4, CREAM);
-    box(8, y + 35, 148, 18, BLUE);
-    txt_mid(8, 148, y + 37, LOGO_SUB, 2, CREAM);
+    txt(12, y + 7, LOGO_TOP, 4, TH->wave_bg);
+    txt(10, y + 5, LOGO_TOP, 4, TH->acc);
+    txt(9, y + 4, LOGO_TOP, 4, TH->text == TH->wave_bg ? TH->frame : TH->text);
+    box(8, y + 35, 148, 18, TH->acc);
+    txt_mid(8, 148, y + 37, LOGO_SUB, 2, TH->on_acc);
     floppy(196, y + 12);
-    for (int i = 0; i < 4; i++) box(164 + 6 * i, y + 40 - 7 * i, 4, 13 + 7 * i, i & 1 ? PINK : ORANGE);
+    for (int i = 0; i < 4; i++) box(164 + 6 * i, y + 40 - 7 * i, 4, 13 + 7 * i, i & 1 ? TH->cursor : TH->slice);
 }
 
 static void wave_cache(void)
@@ -176,38 +208,38 @@ static int32_t wave_x(uint32_t at)
 static void draw_wave(int32_t y, int32_t h)
 {
     const slot_t *s = &slots[prm.slot];
-    ui_box(0, y, 240, h, INK);
+    ui_box(0, y, 240, h, TH->wave_bg);
     int32_t mid = y + h / 2, amp = h / 2 - 6;
     if (!s->d) {
-        txt_mid(0, 240, mid - 14, "EMPTY SLOT", 2, LILAC);
-        txt_mid(0, 240, mid + 8, "LOAD FROM THE WEB PAGE", 1, CREAM);
+        txt_mid(0, 240, mid - 14, "EMPTY SLOT", 2, TH->wave);
+        txt_mid(0, 240, mid + 8, "LOAD FROM THE WEB PAGE", 1, TH->wave);
         return;
     }
     for (int32_t x = 0; x < 232; x++) {
         int32_t a = mid - ui.mx[x] * amp / 128, b = mid - ui.mn[x] * amp / 128;
-        box(4 + x, a, 1, b - a + 1, LIME);
+        box(4 + x, a, 1, b - a + 1, TH->wave);
     }
     if (ui.screen == SCR_SLICE || prm.style == ST_LOOP) {
         for (uint32_t i = 0; i < NSLICE; i++) {
             int32_t x = wave_x(s->slice[i]), sel = ui.screen == SCR_SLICE && i == ui.sel;
-            if (!sel) box(x, y + 4, 1, h - 8, ORANGE);
+            if (!sel) box(x, y + 4, 1, h - 8, TH->slice);
         }
         if (ui.screen == SCR_SLICE) {
             char t[4] = "";
             int32_t x = wave_x(s->slice[ui.sel]);
-            box(x - 1, y + 4, 3, h - 8, PINK);
+            box(x - 1, y + 4, 3, h - 8, TH->cursor);
             cat_int(t, ui.sel + 1);
-            box(x < 220 ? x + 2 : x - 16, y + 4, 14, 9, PINK);
-            txt(x < 220 ? x + 3 : x - 15, y + 5, t, 1, INK);
+            box(x < 220 ? x + 2 : x - 16, y + 4, 14, 9, TH->cursor);
+            txt(x < 220 ? x + 3 : x - 15, y + 5, t, 1, TH->wave_bg);
         }
     } else if (s->loop) {
-        box(wave_x(s->loop_start), y + 4, 2, h - 8, PINK);
+        box(wave_x(s->loop_start), y + 4, 2, h - 8, TH->cursor);
     }
     int32_t at = -1;                               /* the playhead */
     if (deck.sounding) at = (int32_t)(deck.pos >> 32);
     for (int i = 0; i < NVOICE; i++)
         if (vc[i].on && vc[i].order == 0 && vc[i].fade <= 0) at = (int32_t)(vc[i].pos >> 32);
-    if (at >= 0 && (uint32_t)at < s->len) box(wave_x((uint32_t)at), y + 3, 2, h - 6, CREAM);
+    if (at >= 0 && (uint32_t)at < s->len) box(wave_x((uint32_t)at), y + 3, 2, h - 6, TH->frame);
 }
 
 static int32_t bpm_now(void)
@@ -222,26 +254,26 @@ static void draw_slot_bar(int32_t y)
 {
     const slot_t *s = &slots[prm.slot];
     char t[40] = "";
-    ui_box(0, y, 240, 20, LILAC);
+    ui_box(0, y, 240, 20, TH->bg);
     if (plat_ms() < ui.msg_until) {
         cat(t, ui.msg[0]); cat(t, " "); cat(t, ui.msg[1]);
-        txt_mid(0, 240, y + 4, t, width8(t, 2) <= 232 ? 2 : 1, INK);
+        txt_mid(0, 240, y + 4, t, width8(t, 2) <= 232 ? 2 : 1, TH->text);
         return;
     }
     cat_int(t, prm.slot + 1); cat(t, ":"); cat(t, s->d ? s->name : "---");
-    txt(6, y + 4, t, 2, INK);
+    txt(6, y + 4, t, 2, TH->text);
     if (s->d) {
         t[0] = 0; cat_int(t, bpm_now()); cat(t, " BPM");
-        txt(234 - width8(t, 1), y + 7, t, 1, BLUE);
+        txt(234 - width8(t, 1), y + 7, t, 1, TH->label);
     }
 }
 
 static void draw_cells(int32_t y, const char *const *name, char val[4][8])
 {
     for (int i = 0; i < 4; i++) {
-        ui_box(i * 60, y, 60, 30, LILAC);
-        txt_mid(i * 60, 60, y + 4, name[i], 1, BLUE);
-        txt_mid(i * 60, 60, y + 14, val[i], width8(val[i], 2) <= 56 ? 2 : 1, INK);
+        ui_box(i * 60, y, 60, 30, TH->bg);
+        txt_mid(i * 60, 60, y + 4, name[i], 1, TH->label);
+        txt_mid(i * 60, 60, y + 14, val[i], width8(val[i], 2) <= 56 ? 2 : 1, TH->text);
     }
 }
 
@@ -260,14 +292,14 @@ static void draw_main(void)
     static const char *const KN[4] = {"PITCH", "ATTACK", "RELEASE", "GLIDE"};
     /* upper half: rows 0..115 */
     top = 0;
-    cv_begin(240, 116, LILAC);
-    for (int y = 3; y < 58; y += 6) box(0, y, 240, 1, LILAC_D);
+    cv_begin(240, 116, TH->bg);
+    for (int y = 3; y < 58; y += 6) box(0, y, 240, 1, TH->rule);
     draw_logo(0);
     draw_slot_bar(58);
     for (int i = 0; i < NSTYLE; i++) {
         int on = i == prm.style;
-        ui_box(i * 80, 80, 80, 18, on ? BLUE : LILAC);
-        txt_mid(i * 80, 80, 85, STYLE_N[i], 1, on ? CREAM : INK);
+        ui_box(i * 80, 80, 80, 18, on ? TH->acc : TH->bg);
+        txt_mid(i * 80, 80, 85, STYLE_N[i], 1, on ? TH->on_acc : TH->text);
     }
     t[0] = 0;
     if (prm.style == ST_CHORD) { chord_text(t); if (hold_on) cat(t, "  HOLD"); }
@@ -279,13 +311,13 @@ static void draw_main(void)
         cat(t, prm.slice_only ? "SLICE ONLY" : "FROM HERE");
         if (deck.key < 16) { cat(t, "  KEY "); cat_int(t, deck.key + 1); }
     }
-    box(0, 99, 240, 17, CREAM);
-    txt(6, 104, t, 1, BLUE);
-    txt(204, 104, deck.running ? "PLAY" : "STOP", 1, deck.running ? PINK : LILAC_D);
+    box(0, 99, 240, 17, TH->strip);
+    txt(6, 104, t, 1, TH->strip_text);
+    txt(204, 104, deck.running ? "PLAY" : "STOP", 1, deck.running ? TH->cursor : TH->dim);
     cv_blit(0, 0);
     /* lower half: rows 116..239 */
     top = 116;
-    cv_begin(240, 124, LILAC);
+    cv_begin(240, 124, TH->bg);
     draw_wave(116, 92);
     cat_int(v[0], prm.pitch); cat_int(v[1], prm.attack); cat_int(v[2], prm.release);
     if (prm.glide_mode) cat_int(v[3], prm.glide); else cat(v[3], "OFF");
@@ -299,20 +331,20 @@ static void draw_slice(void)
     static const char *const KN[4] = {"MOVE", "FINE", "-", "AUTO"};
     const slot_t *s = &slots[prm.slot];
     top = 0;
-    cv_begin(240, 56, LILAC);
-    box(0, 0, 240, 32, BLUE);
-    txt_mid(0, 240, 9, "SLICE EDIT", 2, CREAM);
+    cv_begin(240, 56, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt_mid(0, 240, 9, "SLICE EDIT", 2, TH->on_acc);
     draw_slot_bar(34);
     cv_blit(0, 0);
     top = 56;
-    cv_begin(240, 144, LILAC);
+    cv_begin(240, 144, TH->bg);
     draw_wave(56, 144);
     cv_blit(0, 56);
     top = 200;
-    cv_begin(240, 40, LILAC);
+    cv_begin(240, 40, TH->bg);
     cat(t, "WHITE KEY "); cat_int(t, ui.sel + 1);
-    txt(4, 200, t, 1, INK);
-    if (s->len) { t[0] = 0; cat_int(t, (int32_t)(s->slice[ui.sel] * 1000u / SRC_RATE)); cat(t, " MS"); txt(236 - width8(t, 1), 200, t, 1, INK); }
+    txt(4, 200, t, 1, TH->text);
+    if (s->len) { t[0] = 0; cat_int(t, (int32_t)(s->slice[ui.sel] * 1000u / SRC_RATE)); cat(t, " MS"); txt(236 - width8(t, 1), 200, t, 1, TH->text); }
     cat_int(v[0], ui.sel + 1); cat(v[1], "<>"); cat(v[3], "< >");
     draw_cells(209, KN, v);
     cv_blit(0, 200);
@@ -323,18 +355,18 @@ static void draw_menu(void)
     char t[24];
     int first = clamp(ui.menu - 4, 0, NMENU - 9);
     top = 0;
-    cv_begin(240, 120, LILAC);
-    box(0, 0, 240, 32, BLUE);
-    txt_mid(0, 240, 9, "MENU", 2, CREAM);
+    cv_begin(240, 120, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt_mid(0, 240, 9, "MENU", 2, TH->on_acc);
     for (int half = 0; half < 2; half++) {
-        if (half) { cv_blit(0, 0); top = 120; cv_begin(240, 120, LILAC); }
+        if (half) { cv_blit(0, 0); top = 120; cv_begin(240, 120, TH->bg); }
         for (int r = 0; r < 9; r++) {
             int m = first + r, y = 36 + 22 * r, on = m == ui.menu;
             if ((y < 120) == half && y + 22 <= 120) continue;
-            if (on) box(2, y, 236, 20, CREAM);
-            txt(8, y + 6, M_NAME[m], 1, on ? BLUE : INK);
+            if (on) box(2, y, 236, 20, TH->strip);
+            txt(8, y + 6, M_NAME[m], 1, on ? TH->strip_text : TH->text);
             menu_value((uint32_t)m, t);
-            txt(232 - width8(t, 2), y + 3, t, 2, on ? BLUE : INK);
+            txt(232 - width8(t, 2), y + 3, t, 2, on ? TH->strip_text : TH->text);
         }
     }
     cv_blit(0, 120);
@@ -351,17 +383,17 @@ static void draw(void)
 void app_splash(void)
 {
     top = 0;
-    cv_begin(240, 120, LILAC);
-    for (int y = 3; y < 120; y += 6) box(0, y, 240, 1, LILAC_D);
-    txt_mid(3, 240, 63, LOGO_TOP, 6, INK);
-    txt_mid(0, 240, 60, LOGO_TOP, 6, CREAM);
+    cv_begin(240, 120, TH->bg);
+    for (int y = 3; y < 120; y += 6) box(0, y, 240, 1, TH->rule);
+    txt_mid(3, 240, 63, LOGO_TOP, 6, TH->wave_bg);
+    txt_mid(0, 240, 60, LOGO_TOP, 6, TH->text == TH->wave_bg ? TH->frame : TH->text);
     cv_blit(0, 0);
     top = 120;
-    cv_begin(240, 120, LILAC);
-    for (int y = 123; y < 240; y += 6) box(0, y, 240, 1, LILAC_D);
-    box(36, 120, 168, 26, BLUE);
-    txt_mid(36, 168, 123, LOGO_SUB, 3, CREAM);
+    cv_begin(240, 120, TH->bg);
+    for (int y = 123; y < 240; y += 6) box(0, y, 240, 1, TH->rule);
+    box(36, 120, 168, 26, TH->acc);
+    txt_mid(36, 168, 123, LOGO_SUB, 3, TH->on_acc);
     floppy(105, 160);
-    txt_mid(0, 240, 214, "BY DRAG0N - 0.1", 1, INK);
+    txt_mid(0, 240, 214, "BY DRAG0N - 0.2", 1, TH->text);
     cv_blit(0, 120);
 }

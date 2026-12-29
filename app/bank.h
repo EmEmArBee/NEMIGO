@@ -1,21 +1,26 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* The sample bank: one block of flash shared freely by five slots. web/bank.js writes the same layout.
- *   0      "NMG1"
+/* The sample bank: one block of flash shared freely by up to 32 slots. web/bank.js writes the same layout.
+ *   0      "NMG2"
  *   4      u32 total bytes (header included)
- *   8      5 records of 96 bytes:
+ *   8      32 records of 96 bytes:
  *            +0 u32 offset from the bank's start   +4 u32 samples   +8 u8 bars   +9 u8 root (MIDI note)
- *            +10 u8 loop on   +12 u32 loop start   +16 u32 key start[16]   +80 char name[12]
- *   512    the samples: signed 8 bit, mono, 22168 Hz
+ *            +10 u8 loop on   +11 u8 type (1 loop, 2 sample)   +12 u32 loop start   +16 u32 key start[16]
+ *            +80 char name[12]
+ *   3584   the samples: signed 8 bit, mono, 22168 Hz
+ * "NMG1" (NEMIGO 0.1: 5 records, samples at 512, no type) is still read.
  * The header is written last, so a transfer cut short leaves an empty bank. */
-#define NSLOT 5u
+#define NSLOT 32u
 #define NSLICE 16u
 #define SRC_RATE 22168u
 #define BANK_BASE 0x97000u
 #define BANK_END 0xDC000u
 #define BANK_BYTES (BANK_END - BANK_BASE)          /* 282,624 */
-#define BANK_HEAD 512u
+#define BANK_HEAD 3584u
+#define BANK_HEAD1 512u
 #define BANK_REC 96u
-#define BANK_MAGIC 0x31474D4Eu                     /* "NMG1" */
+#define BANK_MAGIC 0x32474D4Eu                     /* "NMG2" */
+#define BANK_MAGIC1 0x31474D4Eu                    /* "NMG1" */
+enum { SLOT_ANY, SLOT_LOOP, SLOT_SAMPLE };
 
 typedef struct {
     const int8_t *d;                               /* 0: empty */
@@ -23,7 +28,7 @@ typedef struct {
     uint32_t slice[NSLICE];                        /* where each white key starts */
     uint32_t loop_start;
     uint32_t sig;                                  /* the record's digest: edits made on the FM-1 belong to it */
-    uint8_t bars, root, loop;
+    uint8_t bars, root, loop, type;
     char name[13];
 } slot_t;
 
@@ -34,29 +39,32 @@ static uint32_t nm_rd32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | 
 static uint32_t bank_total(void)                   /* 0: no bank */
 {
     const uint8_t *p = plat_data(BANK_BASE);
-    if (!p || nm_rd32(p) != BANK_MAGIC) return 0;
+    if (!p || (nm_rd32(p) != BANK_MAGIC && nm_rd32(p) != BANK_MAGIC1)) return 0;
     uint32_t n = nm_rd32(p + 4);
-    return n >= BANK_HEAD && n <= BANK_BYTES ? n : 0;
+    return n >= (nm_rd32(p) == BANK_MAGIC ? BANK_HEAD : BANK_HEAD1) && n <= BANK_BYTES ? n : 0;
 }
 
 static void bank_load(void)
 {
     const uint8_t *p = plat_data(BANK_BASE);
     uint32_t total = bank_total();
+    int old = total && nm_rd32(p) == BANK_MAGIC1;
+    uint32_t recs = old ? 5u : NSLOT, data = old ? BANK_HEAD1 : BANK_HEAD;
     for (uint32_t s = 0; s < NSLOT; s++) {
         slot_t *o = &slots[s];
         o->d = 0;                                  /* first: the audio interrupt looks at d */
         o->len = 0;
         o->name[0] = 0;
-        o->bars = 1; o->root = 60; o->loop = 0; o->loop_start = 0; o->sig = 0;
+        o->bars = 1; o->root = 60; o->loop = 0; o->loop_start = 0; o->sig = 0; o->type = SLOT_ANY;
         for (uint32_t i = 0; i < NSLICE; i++) o->slice[i] = 0;
-        if (!total) continue;
+        if (!total || s >= recs) continue;
         const uint8_t *r = p + 8u + s * BANK_REC;
         uint32_t off = nm_rd32(r), len = nm_rd32(r + 4);
-        if (len < 32u || off < BANK_HEAD || off > total || len > total - off) continue;
+        if (len < 32u || off < data || off > total || len > total - off) continue;
         o->bars = r[8] >= 1u && r[8] <= 16u ? r[8] : 1u;
         o->root = r[9] >= 24u && r[9] <= 96u ? r[9] : 60u;
         o->loop = r[10] & 1u;
+        o->type = r[11] <= SLOT_SAMPLE ? r[11] : SLOT_ANY;
         o->loop_start = nm_rd32(r + 12) < len - 16u ? nm_rd32(r + 12) : 0u;
         for (uint32_t i = 0; i < NSLICE; i++) {
             uint32_t v = nm_rd32(r + 16u + 4u * i);

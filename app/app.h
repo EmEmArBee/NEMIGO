@@ -7,7 +7,7 @@
 #define APP_NAME "NEMIGO"
 #define APP_SPLASH_RGB RGB(34, 87, 245)
 #define APP_BLOCK 256u
-#define APP_VERSION "0.1"
+#define APP_VERSION "0.2"
 #define APP_SPLASH
 void app_splash(void);
 

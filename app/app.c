@@ -5,13 +5,30 @@
 #include "ui.h"
 
 /* ---- settings ---- */
-#define SET_MAGIC 0x314D4E53u                      /* "SNM1" */
+#define SET_MAGIC 0x324D4E53u                      /* "SNM2" */
+#define SET_MAGIC1 0x314D4E53u                     /* 0.1's: 5 slots, no theme */
 typedef struct {                                   /* what was changed on the FM-1 for one sample */
     uint32_t sig, slice[NSLICE], loop_start;
     uint8_t loop, root, bars, rsv;
 } edit_t;
 typedef struct { uint32_t magic; param_t p; edit_t e[NSLOT]; } settings_t;
 static settings_t cfg;
+typedef struct { uint32_t magic; uint8_t p[sizeof(param_t) - 1u]; edit_t e[5]; } settings1_t;
+_Static_assert(sizeof(settings_t) <= 3840u, "settings: more than one store object holds");
+
+static int settings_load(void)
+{
+    int n = plat_store_load(OBJ_SETTINGS, &cfg, sizeof cfg);
+    if (n == (int)sizeof cfg && cfg.magic == SET_MAGIC) return 1;
+    if (n != (int)sizeof(settings1_t) || cfg.magic != SET_MAGIC1) return 0;
+    static settings1_t o;                          /* keep what 0.1 saved */
+    memcpy(&o, &cfg, sizeof o);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.magic = SET_MAGIC;
+    memcpy(&cfg.p, o.p, sizeof o.p);
+    memcpy(cfg.e, o.e, sizeof o.e);
+    return 1;
+}
 
 static void defaults(void)
 {
@@ -52,8 +69,8 @@ static int settings_save(void)
 void app_init(void)
 {
     defaults();
-    if (plat_store_load(OBJ_SETTINGS, &cfg, sizeof cfg) == (int)sizeof cfg && cfg.magic == SET_MAGIC
-        && cfg.p.style < NSTYLE && cfg.p.slot < NSLOT && cfg.p.quant < 4u && cfg.p.glide_mode < 3u && cfg.p.mem_n <= 4u)
+    if (settings_load() && cfg.p.style < NSTYLE && cfg.p.slot < NSLOT && cfg.p.quant < 4u && cfg.p.glide_mode < 3u
+        && cfg.p.mem_n <= 4u && cfg.p.theme < NTHEME)
         prm = cfg.p;
     else
         cfg.magic = 0;
@@ -67,12 +84,26 @@ void app_ui_init(void) { ui.wave_slot = -1; ui.redraw = 1; }
 void app_panic(void) { ev_push(EV_STOP, 0); }
 
 /* ---- controls ---- */
-static void slot_go(int32_t s)
+static void slot_mode(void)                        /* the style the slot's type asks for */
 {
-    s = clamp(s, 0, (int32_t)NSLOT - 1);
-    if (s == prm.slot) return;
+    const slot_t *s = &slots[prm.slot];
+    if (s->type == SLOT_LOOP && prm.style != ST_LOOP) set_style(ST_LOOP);
+    else if (s->type == SLOT_SAMPLE && prm.style == ST_LOOP) set_style(ST_NORMAL);
+}
+
+static void slot_go(int32_t d)                     /* to the next slot that holds something */
+{
+    int32_t at = prm.slot, step = d > 0 ? 1 : -1;
+    for (int32_t n = d * step; n; n--) {
+        int32_t i = at + step;
+        while (i >= 0 && i < (int32_t)NSLOT && !slots[i].d) i += step;
+        if (i < 0 || i >= (int32_t)NSLOT) break;
+        at = i;
+    }
+    if (at == prm.slot) return;
     ev_push(EV_STOP, 0);
-    prm.slot = (uint8_t)s;
+    prm.slot = (uint8_t)at;
+    slot_mode();
     ui.dirty = 1;
 }
 
@@ -98,9 +129,8 @@ static void button(uint32_t b)
     switch (b) {
     case B_PLAY: ev_push(EV_PLAY, 0); break;
     case B_HOME:
-        if (ui.screen != SCR_MAIN) ui.screen = SCR_MAIN;
-        else set_style((prm.style + 1) % NSTYLE);
-        ui.dirty = 1;
+        ui.screen = SCR_MAIN;
+
         break;
     case B_EDIT: ui.screen = ui.screen == SCR_SLICE ? SCR_MAIN : SCR_SLICE; break;
     case B_GLO: ui.screen = ui.screen == SCR_MENU ? SCR_MAIN : SCR_MENU; break;
@@ -117,7 +147,7 @@ static void button(uint32_t b)
         { char t[8] = ""; cat_int(t, prm.octave); app_say("OCTAVE", t); }
         ui.dirty = 1;
         break;
-    case B_FX: case B_SEQ: app_say("COMING", "IN 0.2"); break;
+    case B_FX: case B_SEQ: app_say("COMING", "SOON"); break;
     default: break;
     }
 }
@@ -125,7 +155,7 @@ static void button(uint32_t b)
 static void encoder(uint32_t k, int32_t d)
 {
     slot_t *s = &slots[prm.slot];
-    if (k == EN_PRESET) { slot_go(prm.slot + d); return; }
+    if (k == EN_PRESET) { slot_go(d); return; }
     if (ui.screen == SCR_MENU) {
         if (k == EN_SELECT) ui.menu = (uint8_t)clamp(ui.menu + d, 0, NMENU - 1);
         else if (k == EN_K1) menu_turn(ui.menu, d);
@@ -146,7 +176,11 @@ static void encoder(uint32_t k, int32_t d)
         }
         return;
     }
-    if (k == EN_K1) prm.pitch = (int8_t)clamp(prm.pitch + d, -24, 24);
+    if (k == EN_SELECT) {
+        int32_t v = clamp(prm.style + d, 0, NSTYLE - 1);
+        if (v == prm.style) return;
+        set_style(v);
+    } else if (k == EN_K1) prm.pitch = (int8_t)clamp(prm.pitch + d, -24, 24);
     else if (k == EN_K2) prm.attack = (uint8_t)clamp(prm.attack + 2 * d, 0, 100);
     else if (k == EN_K3) prm.release = (uint8_t)clamp(prm.release + 2 * d, 0, 100);
     else if (k == EN_K4) {
@@ -225,7 +259,7 @@ void app_frame(void)
 void app_input_only(void) { input(); }
 
 /* ---- the bank over USB (fm1-base's companion services) ---- */
-static struct { uint8_t head[BANK_HEAD]; uint32_t erased; } up;
+static struct { uint8_t head[BANK_HEAD]; uint32_t erased; } up;   /* head: held back to the end */
 
 static uint32_t crc_add(uint32_t c, const uint8_t *p, uint32_t n)
 {
@@ -249,6 +283,10 @@ static void bank_on(void)
 {
     bank_load();
     if (cfg.magic == SET_MAGIC) edits_apply();
+    if (!slots[prm.slot].d)                        /* the slot in view is gone: the first that holds something */
+        for (uint32_t i = 0; i < NSLOT; i++)
+            if (slots[i].d) { prm.slot = (uint8_t)i; break; }
+    slot_mode();
     engine_mute = 0;
     ui.wave_slot = -1;
     ui.redraw = 1;
@@ -283,7 +321,7 @@ int app_file_read(uint32_t i, uint32_t off, void *dst, uint32_t n)
 
 int app_file_begin(uint32_t i, uint32_t size)
 {
-    if (i || size < BANK_HEAD || size > BANK_BYTES) return -1;
+    if (i || size < BANK_HEAD1 || size > BANK_BYTES) return -1;
     bank_off();
     for (uint32_t k = 0; k < BANK_HEAD; k++) up.head[k] = 0xFF;
     if (plat_data_erase(BANK_BASE)) return -1;
@@ -306,11 +344,13 @@ int app_file_write(uint32_t i, uint32_t off, const void *src, uint32_t n)
 int app_file_commit(uint32_t i, uint32_t size, uint32_t crc)
 {
     const uint8_t *p = plat_data(BANK_BASE);
-    if (i || !p || size < BANK_HEAD || size > BANK_BYTES) return -1;
-    uint32_t c = crc_add(0xFFFFFFFFu, up.head, BANK_HEAD);
-    if ((crc_add(c, p + BANK_HEAD, size - BANK_HEAD) ^ 0xFFFFFFFFu) != crc) return -2;
-    if (nm_rd32(up.head) != BANK_MAGIC || nm_rd32(up.head + 4) != size) return -1;
-    if (plat_data_write(BANK_BASE, up.head, BANK_HEAD)) return -1;
+    if (i || !p || size < BANK_HEAD1 || size > BANK_BYTES) return -1;
+    uint32_t h = size < BANK_HEAD ? size : BANK_HEAD;
+    uint32_t c = crc_add(0xFFFFFFFFu, up.head, h);
+    if ((crc_add(c, p + h, size - h) ^ 0xFFFFFFFFu) != crc) return -2;
+    uint32_t magic = nm_rd32(up.head);
+    if ((magic != BANK_MAGIC && magic != BANK_MAGIC1) || nm_rd32(up.head + 4) != size) return -1;
+    if (plat_data_write(BANK_BASE, up.head, h)) return -1;
     bank_on();
     app_say("SAMPLES", "LOADED");
     return 0;
@@ -361,6 +401,7 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "deckpct")) *got = slots[prm.slot].len ? (int)((deck.pos >> 32) * 100 / slots[prm.slot].len) : -1;
     else if (!strcmp(what, "clockpct")) *got = slots[prm.slot].len ? (int)((deck.clk >> 32) * 100 / slots[prm.slot].len) : -1;
     else if (!strcmp(what, "slot")) *got = prm.slot;
+    else if (!strcmp(what, "theme")) *got = prm.theme;
     else if (!strcmp(what, "len")) *got = (int)slots[prm.slot].len;
     else if (!strcmp(what, "slice1")) *got = (int)slots[prm.slot].slice[1];
     else if (!strcmp(what, "hold")) *got = hold_on;

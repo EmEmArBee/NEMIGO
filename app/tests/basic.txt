@@ -30,7 +30,7 @@ tap PLAY
 wait 60
 expect running 0
 # normal: chromatic, C4 is the recording's pitch
-tap HOME
+turn SELECT 1
 wait 60
 expect style 1
 turn PRESET 1
@@ -64,7 +64,7 @@ shot normal.png
 key 9 up
 wait 60
 # chords: F3..F4 minor, G4..G5 major, both: power chord with a seventh
-tap HOME
+turn SELECT 1
 wait 60
 expect style 2
 key 0 down
@@ -88,8 +88,8 @@ expect voices 0
 key 14 down
 wait 60
 expect voices 3
-expect lowest 7
-expect highest 14
+expect lowest -5
+expect highest 2
 tapkey 13
 wait 60
 expect hold 1
@@ -105,7 +105,7 @@ tap GLO
 wait 60
 shot menu.png
 tap GLO
-tap HOME
+turn SELECT -2
 wait 60
 turn PRESET -1
 wait 80
@@ -128,7 +128,7 @@ expect len 44336
 expect mem 3
 expect style 0
 # glide, legato: the second key slides, letting it go returns to the first
-tap HOME
+turn SELECT 1
 wait 60
 turn PRESET 1
 wait 60
@@ -159,8 +159,8 @@ key 7 up
 wait 100
 expect voices 0
 # loop, solo slice: the key repeats its own piece, letting go returns to the loop
-tap HOME
-tap HOME
+turn SELECT -1
+wait 60
 turn PRESET -1
 wait 60
 expect style 0
@@ -185,3 +185,56 @@ expect running 1
 tap PLAY
 wait 60
 expect running 0
+# the slot's type picks the style: slot 1 is a SAMPLE, slot 0 a LOOP; empty slots are skipped
+turn PRESET 1
+wait 80
+expect slot 1
+expect style 1
+turn SELECT 1
+wait 60
+expect style 2
+turn PRESET 5
+wait 80
+expect slot 1
+expect style 2
+turn PRESET -1
+wait 80
+expect slot 0
+expect style 0
+# colours: the last row of the menu; saved and back after a restart
+tap GLO
+turn SELECT 30
+wait 60
+turn K1 1
+wait 60
+expect theme 1
+shot colors.png
+tap GLO
+tap SAVE
+wait 60
+reboot
+wait 700
+expect theme 1
+shot theme1.png
+tap GLO
+turn SELECT 30
+turn K1 1
+tap GLO
+wait 80
+shot theme2.png
+tap GLO
+turn K1 1
+tap GLO
+wait 80
+shot theme3.png
+tap GLO
+turn K1 1
+tap GLO
+wait 80
+shot theme4.png
+tap GLO
+turn K1 1
+tap GLO
+wait 80
+shot theme5.png
+expect theme 5
