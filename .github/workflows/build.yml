@@ -1,0 +1,41 @@
+# Builds NEMIGO for the FM-1 with fm1-base (pinned) and its JieLi toolchain.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d   # v10.4.0
+
+      - name: fm1-base (pinned)
+        run: |
+          git clone https://github.com/charlesvestal/fm1-base.git base
+          git -C base checkout 7bc43d485ee4bc3e2735f05beab88d5e897e4940
+          git -C base submodule update --init --recursive
+
+      - name: Python packages
+        working-directory: base
+        run: uv sync --frozen --group extras
+
+      - name: JieLi toolchain and SDK files
+        run: base/tools/setup_toolchain.sh --only jieli,ac79-sdk
+
+      - name: Build
+        run: base/.venv/bin/python base/tools/build.py app --release 0.1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: app/build/*.fwsc
+          if-no-files-found: error
