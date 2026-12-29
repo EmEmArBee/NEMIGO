@@ -32,7 +32,10 @@ jobs:
         run: base/tools/setup_toolchain.sh --only jieli,ac79-sdk
 
       - name: Build
-        run: base/.venv/bin/python base/tools/build.py app --release 0.1
+        run: |
+          VERSION=$(sed -n 's/^#define APP_VERSION "\(.*\)"/\1/p' app/app.h)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          base/.venv/bin/python base/tools/build.py app --release "$VERSION"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -45,9 +48,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.1 >/dev/null 2>&1; then
-            gh release upload v0.1 app/build/*.fwsc --clobber
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" app/build/*.fwsc --clobber
           else
-            gh release create v0.1 app/build/*.fwsc --target "$GITHUB_SHA" \
-              --title "NEMIGO 0.1" --notes "First test build. Back up your Jungle Breaker data before installing."
+            gh release create "v$VERSION" app/build/*.fwsc --target "$GITHUB_SHA" \
+              --title "NEMIGO $VERSION" --notes "Test build. Back up your Jungle Breaker data before installing."
           fi
