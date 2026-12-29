@@ -1,0 +1,227 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEMIGO SAMPLER: your samples</title>
+<style>
+:root { --lilac:#aa9cf8; --blue:#2252ec; --cream:#fcf6e8; --ink:#161428; --lime:#b8fa68; --orange:#ff9e18; --pink:#ff5ca0 }
+* { box-sizing: border-box }
+body { margin: 0; padding: 16px; background: var(--lilac); color: var(--ink); font: 700 14px ui-monospace, Menlo, Consolas, monospace }
+main { max-width: 820px; margin: auto }
+h1 { margin: 0 0 12px; font-size: 34px; color: var(--cream); text-shadow: 3px 3px 0 var(--blue), 6px 6px 0 var(--ink); letter-spacing: 2px }
+section { background: var(--lilac); border: 3px solid var(--blue); box-shadow: 0 0 0 2px var(--cream); padding: 10px; margin: 0 0 14px }
+button, select, input { font: inherit; color: var(--ink); background: var(--cream); border: 2px solid var(--blue); border-radius: 0; padding: 4px 8px }
+button { cursor: pointer } button:disabled { opacity: .5; cursor: default }
+button.on { background: var(--blue); color: var(--cream) }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 }
+canvas { display: block; width: 100%; height: 150px; background: #000; cursor: crosshair }
+#meter { height: 16px; background: var(--cream); border: 2px solid var(--blue) } #meter i { display: block; height: 100%; background: var(--lime) }
+#status { min-height: 1.4em }
+input[type=number] { width: 6em } input.name { width: 10em; text-transform: uppercase }
+.keys button { min-width: 2.6em }
+</style>
+<main>
+<h1>&#886;eMig0 S&#1076;MpLe&#1071;</h1>
+<section>
+  <div class="row">
+    <button id="read">Read from FM-1</button>
+    <button id="send">Send to FM-1</button>
+    <button id="save">Save bank to file</button>
+    <label><button id="openb">Open bank</button><input type="file" id="bankfile" accept=".nmg" hidden></label>
+  </div>
+  <div id="meter"><i></i></div>
+  <div class="row"><span id="used"></span></div>
+  <div id="status">Connect the FM-1 with a USB cable, stop PLAY and use Chrome or Edge.</div>
+</section>
+<section>
+  <div class="row" id="tabs"></div>
+  <div class="row">
+    <label>Audio <input type="file" id="file" accept="audio/*"></label>
+  </div>
+  <div class="row">
+    <label>From (s) <input type="number" id="from" min="0" step="0.01" value="0"></label>
+    <label>To (s) <input type="number" id="to" min="0" step="0.01" value="0"></label>
+    <label><input type="checkbox" id="norm" checked> normalize</label>
+    <button id="trim">Trim</button>
+    <button id="empty">Empty slot</button>
+  </div>
+  <canvas id="wave" width="1600" height="300"></canvas>
+  <div class="row keys" id="keys"></div>
+  <div class="row">
+    <button id="auto">Autoslice on hits</button>
+    <button id="equal">16 equal parts</button>
+    <button id="play">&#9654; from key</button>
+    <button id="stop">&#9632;</button>
+  </div>
+  <div class="row">
+    <label>Name <input class="name" id="name" maxlength="12"></label>
+    <label>Bars <select id="bars"><option>1<option>2<option>4<option>8<option>16</select></label>
+    <label>Root <select id="root"></select></label>
+    <label><input type="checkbox" id="loop"> sample loop</label>
+    <span id="bpm"></span>
+  </div>
+  <p>Pick a white key (1 = low F) and click the waveform to set where it starts. With sample loop on, Shift+click sets the loop point.</p>
+  <p>Only load audio you have the right to use.</p>
+</section>
+</main>
+<script type="module">
+import { Companion, findCompanions } from "./companion.js";
+import * as B from "./bank.js";
+
+const $ = (id) => document.getElementById(id);
+const say = (t) => { $("status").textContent = t; };
+let slots = Array(B.NSLOT).fill(null), sources = Array(B.NSLOT).fill(null), cur = 0, key = 0, audio, playing;
+
+const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+for (let n = 36; n <= 84; n++) $("root").add(new Option(NOTES[n % 12] + (Math.floor(n / 12) - 1), n));
+
+function stop() { playing?.stop(); playing = null; }
+
+function draw() {
+  const s = slots[cur];
+  [...$("tabs").children].forEach((b, i) => {
+    b.className = i === cur ? "on" : "";
+    b.textContent = `${i + 1}: ${slots[i] ? slots[i].name || "SAMPLE" : "---"}`;
+  });
+  [...$("keys").children].forEach((b, i) => { b.className = i === key ? "on" : ""; });
+  const used = slots.reduce((n, x) => n + (x ? x.pcm.length : 0), 0);
+  $("used").textContent = `${(used / B.RATE).toFixed(2)} s used of ${(B.CAPACITY / B.RATE).toFixed(2)} s`;
+  const bar = $("meter").firstElementChild;
+  bar.style.width = Math.min(100, 100 * used / B.CAPACITY) + "%";
+  bar.style.background = used > B.CAPACITY ? "var(--pink)" : "var(--lime)";
+  $("send").disabled = used > B.CAPACITY;
+  const c = $("wave"), g = c.getContext("2d"), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  $("name").value = s?.name ?? ""; $("bars").value = s?.bars ?? 1; $("root").value = s?.root ?? 60; $("loop").checked = !!s?.loop;
+  $("bpm").textContent = s ? `${(s.bars * 240 * B.RATE / s.pcm.length).toFixed(1)} BPM, ${(s.pcm.length / B.RATE).toFixed(2)} s` : "";
+  if (!s) return;
+  g.fillStyle = "#b8fa68";
+  for (let x = 0; x < W; x++) {
+    let lo = 0, hi = 0;
+    for (let i = Math.floor(x * s.pcm.length / W), e = Math.floor((x + 1) * s.pcm.length / W); i <= e && i < s.pcm.length; i++) {
+      lo = Math.min(lo, s.pcm[i]); hi = Math.max(hi, s.pcm[i]);
+    }
+    g.fillRect(x, H / 2 - hi * H / 260, 1, Math.max(1, (hi - lo) * H / 260));
+  }
+  g.font = "bold 24px monospace";
+  s.slices.forEach((at, i) => {
+    const x = at * W / s.pcm.length;
+    g.fillStyle = i === key ? "#ff5ca0" : "#ff9e18";
+    g.fillRect(x, 0, i === key ? 6 : 2, H);
+    g.fillText(i + 1, x + 8, 26 + (i % 3) * 26);
+  });
+  if (s.loop) { g.fillStyle = "#fcf6e8"; g.fillRect(s.loopStart * W / s.pcm.length, H - 60, 6, 60); }
+}
+
+function cut(i) {                                   // the slot from its source file, between "Da" and "A"
+  const src = sources[i];
+  const a = Math.max(0, Math.round(Number($("from").value) * B.RATE));
+  const z = Math.min(src.data.length, Math.round(Number($("to").value) * B.RATE) || src.data.length);
+  if (z - a < 64) throw new Error("the selection is too short");
+  const pcm = B.to8bit(src.data.subarray(a, z), $("norm").checked);
+  const old = slots[i];
+  slots[i] = { pcm, name: old?.name || src.name, bars: B.guessBars(pcm.length), root: old?.root ?? 60,
+    loop: old?.loop ?? false, loopStart: 0, slices: B.autoSlices(pcm) };
+}
+
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { say("Error: " + e.message); } draw(); };
+
+for (let i = 0; i < B.NSLOT; i++) {
+  const b = document.createElement("button");
+  b.onclick = () => { stop(); cur = i; $("from").value = 0; $("to").value = sources[i] ? (sources[i].data.length / B.RATE).toFixed(2) : 0; draw(); };
+  $("tabs").append(b);
+}
+for (let i = 0; i < B.NSLICE; i++) {
+  const b = document.createElement("button");
+  b.textContent = i + 1;
+  b.onclick = () => { key = i; draw(); };
+  $("keys").append(b);
+}
+
+$("file").onchange = guard(async () => {
+  const f = $("file").files[0];
+  if (!f) return;
+  const ctx = new OfflineAudioContext(1, 1, B.RATE);
+  const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+  const data = new Float32Array(buf.length);
+  for (let c = 0; c < buf.numberOfChannels; c++)
+    buf.getChannelData(c).forEach((v, i) => { data[i] += v / buf.numberOfChannels; });
+  sources[cur] = { data, name: f.name.replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9 #+-]/g, " ").toUpperCase().slice(0, 12) };
+  $("from").value = 0; $("to").value = (data.length / B.RATE).toFixed(2);
+  slots[cur] = null;
+  cut(cur);
+  $("file").value = "";
+  say("Sample ready. Check tempo and slices, then send it to the FM-1.");
+});
+$("trim").onclick = guard(async () => { if (!sources[cur]) throw new Error("load the audio file again to trim it"); stop(); cut(cur); });
+$("empty").onclick = guard(async () => { stop(); slots[cur] = sources[cur] = null; });
+$("auto").onclick = guard(async () => { if (slots[cur]) slots[cur].slices = B.autoSlices(slots[cur].pcm); });
+$("equal").onclick = guard(async () => { if (slots[cur]) slots[cur].slices = B.equalSlices(slots[cur].pcm.length); });
+$("wave").onclick = guard(async (e) => {
+  const s = slots[cur];
+  if (!s) return;
+  const r = $("wave").getBoundingClientRect();
+  const at = Math.max(0, Math.min(s.pcm.length - 17, Math.round((e.clientX - r.left) / r.width * s.pcm.length)));
+  if (e.shiftKey) s.loopStart = at; else s.slices[key] = at;
+});
+$("name").onchange = guard(async () => { if (slots[cur]) slots[cur].name = $("name").value.toUpperCase(); });
+$("bars").onchange = guard(async () => { if (slots[cur]) slots[cur].bars = Number($("bars").value); });
+$("root").onchange = guard(async () => { if (slots[cur]) slots[cur].root = Number($("root").value); });
+$("loop").onchange = guard(async () => { if (slots[cur]) slots[cur].loop = $("loop").checked; });
+$("play").onclick = guard(async () => {
+  const s = slots[cur];
+  if (!s) return;
+  stop();
+  audio ??= new AudioContext();
+  const buf = audio.createBuffer(1, s.pcm.length, B.RATE);
+  buf.getChannelData(0).set(Float32Array.from(s.pcm, (v) => v / 128));
+  playing = audio.createBufferSource();
+  playing.buffer = buf; playing.loop = true;
+  playing.connect(audio.destination);
+  playing.start(0, s.slices[key] / B.RATE);
+});
+$("stop").onclick = stop;
+
+$("save").onclick = guard(async () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([B.encodeBank(slots)]));
+  a.download = "nemigo.nmg";
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+$("openb").onclick = () => $("bankfile").click();
+$("bankfile").onchange = guard(async () => {
+  const f = $("bankfile").files[0];
+  if (!f) return;
+  slots = B.decodeBank(new Uint8Array(await f.arrayBuffer()));
+  sources = Array(B.NSLOT).fill(null);
+  $("bankfile").value = "";
+});
+
+async function device(job) {
+  if (!navigator.requestMIDIAccess) throw new Error("this browser has no Web MIDI: use Chrome or Edge");
+  const access = await navigator.requestMIDIAccess({ sysex: true });
+  const found = (await findCompanions(access)).find((f) => f.hello.name === "NEMIGO");
+  if (!found) throw new Error("no FM-1 running NEMIGO found");
+  const fm1 = new Companion(found.input, found.output);
+  $("read").disabled = $("send").disabled = true;
+  try {
+    const file = (await fm1.files()).find((f) => f.name === "BANK");
+    await job(fm1, file);
+  } finally { fm1.close(); $("read").disabled = false; }
+}
+const progress = (what) => (a, b) => say(`${what}… ${b ? Math.round(100 * a / b) : 0}%`);
+
+$("read").onclick = guard(() => device(async (fm1, file) => {
+  if (!file.size) { say("There are no samples on the FM-1."); return; }
+  slots = B.decodeBank(await fm1.read(file.index, progress("Reading")));
+  sources = Array(B.NSLOT).fill(null);
+  say("Bank read.");
+}));
+$("send").onclick = guard(() => device(async (fm1, file) => {
+  await fm1.write(file.index, B.encodeBank(slots), progress("Sending"));
+  say("Done. The samples are on the FM-1.");
+}));
+draw();
+</script>
+</html>

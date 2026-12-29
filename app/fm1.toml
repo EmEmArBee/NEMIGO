@@ -1,0 +1,18 @@
+# NEMIGO SAMPLER: build settings (fm1-base/tools/build.py app)
+name = "NEMIGO"
+id_prefix = "FM-1_63"
+usb_manufacturer = "Nemigo"
+usb_product = "NEMIGO FM-1"
+o2 = []
+ble = false
+companion = true
+words = "words.tsv"
+tagline = "8 bit sampler"
+repo = "https://github.com/EmEmArBee/NEMIGO"
+licence = "MPL-2.0"
+author = "drag0n"
+description = "A lo-fi 8 bit sampler: five samples, sliced loops, chords on one key."
+tags = ["sampler"]
+credits = "Costruito su fm1-base."
+install = "https://github.com/EmEmArBee/NEMIGO/releases"
+screenshot = "docs/screen.png"
