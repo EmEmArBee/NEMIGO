@@ -14,7 +14,7 @@ for (let k = 0; k < 8; k++) {
 }
 const tone = Float32Array.from({ length: B.RATE }, (_, i) =>
   0.5 * Math.sin(2 * Math.PI * 261.63 * i / B.RATE) + 0.2 * Math.sin(2 * Math.PI * 523.25 * i / B.RATE));
-const slot = (x, name, loop, type) => { const pcm = B.to8bit(x); return { pcm, name, type, bars: 1, root: 60, loop, loopStart: 0, slices: B.autoSlices(pcm) }; };
+const slot = (x, name, loop, type) => { const pcm = B.to8bit(x); return { pcm, name, type, bars: 1, root: 60, loop, loopStart: 0, loopEnd: pcm.length, slices: B.autoSlices(pcm) }; };
 const bank = B.encodeBank([slot(beat, "BEAT", false, B.LOOP), slot(tone, "TONE C4", true, B.SAMPLE)]);
 const back = B.decodeBank(bank);
 if (back[0].pcm.length !== beat.length || back[1].name !== "TONE C4" || back[2]) throw new Error("bank round trip");

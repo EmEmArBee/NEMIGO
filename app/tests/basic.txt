@@ -30,7 +30,7 @@ tap PLAY
 wait 60
 expect running 0
 # normal: chromatic, C4 is the recording's pitch
-turn SELECT 1
+tap SEL
 wait 60
 expect style 1
 turn PRESET 1
@@ -64,7 +64,7 @@ shot normal.png
 key 9 up
 wait 60
 # chords: F3..F4 minor, G4..G5 major, both: power chord with a seventh
-turn SELECT 1
+tap SEL
 wait 60
 expect style 2
 key 0 down
@@ -105,7 +105,7 @@ tap GLO
 wait 60
 shot menu.png
 tap GLO
-turn SELECT -2
+tap SEL
 wait 60
 turn PRESET -1
 wait 80
@@ -128,7 +128,7 @@ expect len 44336
 expect mem 3
 expect style 0
 # glide, legato: the second key slides, letting it go returns to the first
-turn SELECT 1
+tap SEL
 wait 60
 turn PRESET 1
 wait 60
@@ -159,7 +159,9 @@ key 7 up
 wait 100
 expect voices 0
 # loop, solo slice: the key repeats its own piece, letting go returns to the loop
-turn SELECT -1
+tap SEL
+wait 60
+tap SEL
 wait 60
 turn PRESET -1
 wait 60
@@ -190,7 +192,7 @@ turn PRESET 1
 wait 80
 expect slot 1
 expect style 1
-turn SELECT 1
+tap SEL
 wait 60
 expect style 2
 turn PRESET 5

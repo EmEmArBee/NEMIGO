@@ -41,7 +41,7 @@ static const theme_t THEME[NTHEME] = {
 };
 #define TH (&THEME[prm.theme < NTHEME ? prm.theme : 0])
 
-enum { SCR_MAIN, SCR_SLICE, SCR_MENU };
+enum { SCR_MAIN, SCR_SLICE, SCR_MENU, SCR_FX, SCR_SEQ };
 static struct {
     uint32_t keys, btn;
     uint8_t screen, redraw, menu, sel, rec, rec_n, dirty;
@@ -51,6 +51,10 @@ static struct {
     uint32_t msg_until, drawn_at;
     int8_t wave_slot;
     int8_t mn[232], mx[232];
+    uint32_t sent;                                 /* the keys whose note went to the engine */
+    uint16_t fx_held, fx_latched;
+    uint8_t fx_sel, step, point;                   /* point: the loop point FINE moves (0 start, 1 end) */
+    uint8_t sq_pending, sq_minor, sq_major;        /* the chord being written into a step */
 } ui;
 
 /* ---- small text tools ---- */
@@ -113,6 +117,15 @@ static void menu_value(uint32_t m, char *t)
     }
 }
 
+static const char *const FX_N[NFX] = {"DIVE", "RISE", "RADIO", "CRUSH", "LO-FI", "DIST", "RING", "CHOP", "GATE",
+    "DUCK", "PAN", "BOOM", "JET", "METAL", "GLITCH", "SHIMMER"};
+
+static int sample_edit(void)                       /* EDIT shows loop points, not cue points */
+{
+    const slot_t *s = &slots[prm.slot];
+    return s->type == SLOT_SAMPLE || (s->type == SLOT_ANY && prm.style != ST_LOOP);
+}
+
 static void set_style(int32_t v)
 {
     prm.style = (uint8_t)v;
@@ -136,7 +149,7 @@ static void menu_turn(uint32_t m, int32_t d)
     case M_LOOP: STEP(s->loop, 0, 1); break;
     case M_LOOPAT:
         if (s->len > 32u)
-            s->loop_start = (uint32_t)clamp((int32_t)s->loop_start + d * (int32_t)(s->len / 100u), 0, (int32_t)s->len - 16);
+            s->loop_start = (uint32_t)clamp((int32_t)s->loop_start + d * (int32_t)(s->len / 100u), 0, (int32_t)s->loop_end - 32);
         break;
     case M_ROOT: STEP(s->root, 24, 96); break;
     case M_BARS: STEP(s->bars, 1, 16); break;
@@ -219,7 +232,8 @@ static void draw_wave(int32_t y, int32_t h)
         int32_t a = mid - ui.mx[x] * amp / 128, b = mid - ui.mn[x] * amp / 128;
         box(4 + x, a, 1, b - a + 1, TH->wave);
     }
-    if (ui.screen == SCR_SLICE || prm.style == ST_LOOP) {
+    int points = ui.screen == SCR_SLICE ? sample_edit() : prm.style != ST_LOOP;
+    if (!points) {
         for (uint32_t i = 0; i < NSLICE; i++) {
             int32_t x = wave_x(s->slice[i]), sel = ui.screen == SCR_SLICE && i == ui.sel;
             if (!sel) box(x, y + 4, 1, h - 8, TH->slice);
@@ -233,7 +247,14 @@ static void draw_wave(int32_t y, int32_t h)
             txt(x < 220 ? x + 3 : x - 15, y + 5, t, 1, TH->wave_bg);
         }
     } else if (s->loop) {
-        box(wave_x(s->loop_start), y + 4, 2, h - 8, TH->cursor);
+        int32_t a = wave_x(s->loop_start), b = wave_x(s->loop_end - 1u);
+        box(a, y + 4, 2, h - 8, TH->cursor);
+        box(b - 1, y + 4, 2, h - 8, TH->slice);
+        box(a, y + 4, b - a, 2, TH->cursor);
+        if (ui.screen == SCR_SLICE) {
+            box(a, y + 4, 9, 9, TH->cursor); txt(a + 2, y + 5, "S", 1, TH->wave_bg);
+            box(b - 9, y + h - 13, 9, 9, TH->slice); txt(b - 7, y + h - 12, "E", 1, TH->wave_bg);
+        }
     }
     int32_t at = -1;                               /* the playhead */
     if (deck.sounding) at = (int32_t)(deck.pos >> 32);
@@ -262,7 +283,7 @@ static void draw_slot_bar(int32_t y)
     }
     cat_int(t, prm.slot + 1); cat(t, ":"); cat(t, s->d ? s->name : "---");
     txt(6, y + 4, t, 2, TH->text);
-    if (s->d) {
+    if (s->d && s->type != SLOT_SAMPLE) {
         t[0] = 0; cat_int(t, bpm_now()); cat(t, " BPM");
         txt(234 - width8(t, 1), y + 7, t, 1, TH->label);
     }
@@ -302,14 +323,21 @@ static void draw_main(void)
         txt_mid(i * 80, 80, 85, STYLE_N[i], 1, on ? TH->on_acc : TH->text);
     }
     t[0] = 0;
-    if (prm.style == ST_CHORD) { chord_text(t); if (hold_on) cat(t, "  HOLD"); }
+    if (prm.style == ST_CHORD) {
+        chord_text(t);
+        if (hold_on) cat(t, "  HOLD");
+        if (seq.run) { cat(t, "  SEQ "); cat_int(t, seq.at + 1); cat(t, "/"); cat_int(t, prm.steps[prm.pat]); }
+    }
     else if (prm.style == ST_NORMAL) {
         if (ui.rec) cat(t, "PLAY THE CHORD...");
         else if (prm.mem_n) { cat(t, "CHORD MEMORY "); cat_int(t, prm.mem_n); }
         else cat(t, prm.poly ? "POLY" : "MONO");
     } else {
         cat(t, prm.slice_only ? "SLICE ONLY" : "FROM HERE");
-        if (deck.key < 16) { cat(t, "  KEY "); cat_int(t, deck.key + 1); }
+        if (pads) {
+            for (int i = 0; i < NPAD; i++)
+                if (pads >> i & 1u) { t[0] = 0; cat(t, PAD_N[i]); break; }
+        } else if (deck.key < 16) { cat(t, "  KEY "); cat_int(t, deck.key + 1); }
     }
     box(0, 99, 240, 17, TH->strip);
     txt(6, 104, t, 1, TH->strip_text);
@@ -323,6 +351,114 @@ static void draw_main(void)
     if (prm.glide_mode) cat_int(v[3], prm.glide); else cat(v[3], "OFF");
     draw_cells(209, KN, v);
     cv_blit(0, 116);
+}
+
+static void draw_points(void)                      /* EDIT on a sample: where it loops */
+{
+    char v[4][8] = {"", "", "", ""}, t[40] = "";
+    static const char *const KN[4] = {"START", "END", "FINE", "LOOP"};
+    const slot_t *s = &slots[prm.slot];
+    top = 0;
+    cv_begin(240, 56, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt_mid(0, 240, 9, "LOOP EDIT", 2, TH->on_acc);
+    draw_slot_bar(34);
+    cv_blit(0, 0);
+    top = 56;
+    cv_begin(240, 144, TH->bg);
+    draw_wave(56, 144);
+    cv_blit(0, 56);
+    top = 200;
+    cv_begin(240, 40, TH->bg);
+    if (s->len) {
+        cat_int(t, (int32_t)(s->loop_start * 1000u / SRC_RATE)); cat(t, " - ");
+        cat_int(t, (int32_t)(s->loop_end * 1000u / SRC_RATE)); cat(t, " MS");
+        txt(4, 200, t, 1, TH->text);
+        cat_int(v[0], (int32_t)(s->loop_start * 100u / s->len)); cat(v[0], "%");
+        cat_int(v[1], (int32_t)(s->loop_end * 100u / s->len)); cat(v[1], "%");
+    }
+    txt(236 - width8(ui.point ? "FINE: END" : "FINE: START", 1), 200, ui.point ? "FINE: END" : "FINE: START", 1, TH->text);
+    cat(v[2], "<>"); cat(v[3], s->loop ? "ON" : "OFF");
+    draw_cells(209, KN, v);
+    cv_blit(0, 200);
+}
+
+static void draw_fx(void)
+{
+    char v[4][8] = {"", "", "", ""}, t[32] = "";
+    static const char *const KN[4] = {"AMOUNT", "RATE", "SWEEP", "LATCH"};
+    static const char *const RATE_N[4] = {"1/4", "1/8", "1/16", "1/32"}, *const SWEEP_N[4] = {"1BT", "2BT", "1BAR", "2BAR"};
+    uint32_t on = fx_on;
+    top = 0;
+    cv_begin(240, 116, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt_mid(0, 240, 9, "EFFECTS", 2, TH->on_acc);
+    cat(t, "WHITE KEYS  -  "); cat(t, FX_N[ui.fx_sel]);
+    txt(6, 38, t, 1, TH->label);
+    for (int i = 0; i < NFX; i++) {
+        int x = (i % 4) * 60, y = 50 + (i / 4) * 40, lit = (int)(on >> i & 1u);
+        if (y >= 116) continue;
+        ui_box(x, y, 60, 38, lit ? TH->acc : TH->bg);
+        txt_mid(x, 60, y + 15, FX_N[i], 1, lit ? TH->on_acc : TH->text);
+    }
+    cv_blit(0, 0);
+    top = 116;
+    cv_begin(240, 124, TH->bg);
+    for (int i = 0; i < NFX; i++) {
+        int x = (i % 4) * 60, y = 50 + (i / 4) * 40, lit = (int)(on >> i & 1u);
+        if (y + 38 <= 116) continue;
+        ui_box(x, y, 60, 38, lit ? TH->acc : TH->bg);
+        txt_mid(x, 60, y + 15, FX_N[i], 1, lit ? TH->on_acc : TH->text);
+    }
+    cat_int(v[0], prm.fx_amt[ui.fx_sel]); cat(v[1], RATE_N[prm.fx_rate]); cat(v[2], SWEEP_N[prm.fx_sweep]);
+    cat(v[3], prm.fx_latch ? "ON" : "OFF");
+    draw_cells(209, KN, v);
+    cv_blit(0, 116);
+}
+
+static void step_text(const step_t *p, char *t)
+{
+    t[0] = 0;
+    if (!p->note) { cat(t, "--"); return; }
+    cat(t, NOTE_N[p->note % 12]);
+    cat(t, p->kind == 0 ? "m" : p->kind == 2 ? "p7" : "");
+}
+
+static void draw_seq_row(int i)
+{
+    int x = (i % 4) * 60, y = 36 + (i / 4) * 43;
+    const step_t *p = &pat[prm.pat][i];
+    char t[12];
+    int used = i < prm.steps[prm.pat], playing = seq.run && seq.at == i, cur = ui.step == i;
+    if (cur) box(x, y, 60, 42, TH->cursor);
+    box(x + 2, y + 2, 56, 38, playing ? TH->acc : TH->wave_bg);
+    if (!used) return;
+    uint16_t c = playing ? TH->on_acc : TH->wave;
+    step_text(p, t);
+    txt_mid(x, 60, y + 9, t, 2, c);
+    t[0] = 0; cat_int(t, SEQ_BEATS[p->len & 7u]); cat(t, " BT");
+    txt_mid(x, 60, y + 28, t, 1, c);
+}
+
+static void draw_seq(void)
+{
+    char v[4][8] = {"", "", "", ""}, t[32] = "";
+    static const char *const KN[4] = {"STEP", "BEATS", "STEPS", "PATTERN"};
+    top = 0;
+    cv_begin(240, 120, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt(8, 9, "SEQUENCER", 2, TH->on_acc);
+    cat_int(t, prm.bpm); cat(t, " BPM");
+    txt(232 - width8(t, 1), 12, t, 1, TH->on_acc);
+    for (int i = 0; i < 8; i++) draw_seq_row(i);
+    cv_blit(0, 0);
+    top = 120;
+    cv_begin(240, 120, TH->bg);
+    for (int i = 4; i < 16; i++) draw_seq_row(i);
+    cat_int(v[0], ui.step + 1); cat_int(v[1], SEQ_BEATS[pat[prm.pat][ui.step].len & 7u]);
+    cat_int(v[2], prm.steps[prm.pat]); cat_int(v[3], prm.pat + 1);
+    draw_cells(209, KN, v);
+    cv_blit(0, 120);
 }
 
 static void draw_slice(void)
@@ -376,6 +512,9 @@ static void draw(void)
 {
     if (ui.wave_slot != (int8_t)prm.slot) wave_cache();
     if (ui.screen == SCR_MENU) draw_menu();
+    else if (ui.screen == SCR_FX) draw_fx();
+    else if (ui.screen == SCR_SEQ) draw_seq();
+    else if (ui.screen == SCR_SLICE && sample_edit()) draw_points();
     else if (ui.screen == SCR_SLICE) draw_slice();
     else draw_main();
 }
@@ -394,6 +533,6 @@ void app_splash(void)
     box(36, 120, 168, 26, TH->acc);
     txt_mid(36, 168, 123, LOGO_SUB, 3, TH->on_acc);
     floppy(105, 160);
-    txt_mid(0, 240, 214, "BY DRAG0N - 0.2", 1, TH->text);
+    txt_mid(0, 240, 214, "BY DRAG0N - 0.3", 1, TH->text);
     cv_blit(0, 120);
 }

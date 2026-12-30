@@ -1,32 +1,51 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* NEMIGO SAMPLER: a lo-fi 8 bit sampler for the M-VAVE FM-1. Unity build: the platform, then this. */
+#include <stddef.h>
 #include "bank.h"
 #include "engine.h"
 #include "ui.h"
 
 /* ---- settings ---- */
-#define SET_MAGIC 0x324D4E53u                      /* "SNM2" */
+#define SET_MAGIC 0x334D4E53u                      /* "SNM3" */
+#define SET_MAGIC2 0x324D4E53u                     /* 0.2's: no effects, sequencer or loop ends */
 #define SET_MAGIC1 0x314D4E53u                     /* 0.1's: 5 slots, no theme */
 typedef struct {                                   /* what was changed on the FM-1 for one sample */
     uint32_t sig, slice[NSLICE], loop_start;
     uint8_t loop, root, bars, rsv;
 } edit_t;
-typedef struct { uint32_t magic; param_t p; edit_t e[NSLOT]; } settings_t;
+typedef struct {
+    uint32_t magic; param_t p; edit_t e[NSLOT];
+    uint32_t loop_end[NSLOT];
+    step_t pat[NPAT][NSTEP];
+} settings_t;
 static settings_t cfg;
-typedef struct { uint32_t magic; uint8_t p[sizeof(param_t) - 1u]; edit_t e[5]; } settings1_t;
+#define P2 offsetof(param_t, fx_amt)               /* 0.2's param_t: everything before the effects */
+typedef struct { uint32_t magic; uint8_t p[P2 - 1u]; edit_t e[5]; } settings1_t;
+typedef struct { uint32_t magic; uint8_t p[P2]; edit_t e[NSLOT]; } settings2_t;
 _Static_assert(sizeof(settings_t) <= 3840u, "settings: more than one store object holds");
 
-static int settings_load(void)
+static int settings_load(void)                     /* prm holds the defaults: an old save fills its part */
 {
     int n = plat_store_load(OBJ_SETTINGS, &cfg, sizeof cfg);
     if (n == (int)sizeof cfg && cfg.magic == SET_MAGIC) return 1;
-    if (n != (int)sizeof(settings1_t) || cfg.magic != SET_MAGIC1) return 0;
-    static settings1_t o;                          /* keep what 0.1 saved */
-    memcpy(&o, &cfg, sizeof o);
+    static union { settings1_t a; settings2_t b; } o;
+    uint32_t np = 0, ne = 0;
+    const void *p = 0;
+    const edit_t *e = 0;
+    if (n == (int)sizeof(settings1_t) && cfg.magic == SET_MAGIC1) {
+        memcpy(&o.a, &cfg, sizeof o.a);
+        p = o.a.p; np = sizeof o.a.p; e = o.a.e; ne = 5;
+    } else if (n == (int)sizeof(settings2_t) && cfg.magic == SET_MAGIC2) {
+        memcpy(&o.b, &cfg, sizeof o.b);
+        p = o.b.p; np = sizeof o.b.p; e = o.b.e; ne = NSLOT;
+    } else
+        return 0;
     memset(&cfg, 0, sizeof cfg);
     cfg.magic = SET_MAGIC;
-    memcpy(&cfg.p, o.p, sizeof o.p);
-    memcpy(cfg.e, o.e, sizeof o.e);
+    cfg.p = prm;
+    memcpy(&cfg.p, p, np);
+    memcpy(cfg.e, e, ne * sizeof *e);
+    memcpy(cfg.pat, pat, sizeof pat);
     return 1;
 }
 
@@ -34,7 +53,12 @@ static void defaults(void)
 {
     param_t z = {0};
     z.style = ST_LOOP; z.quant = 1; z.glide = 30; z.release = 10; z.poly = 0;
+    for (int i = 0; i < NFX; i++) z.fx_amt[i] = 70;
+    z.fx_rate = 1; z.fx_sweep = 2; z.bpm = 100;
+    for (uint32_t i = 0; i < NPAT; i++) z.steps[i] = 4;
     prm = z;
+    for (uint32_t i = 0; i < NPAT; i++)
+        for (uint32_t k = 0; k < NSTEP; k++) pat[i][k] = (step_t){0, 0, 3};
 }
 
 static void edits_apply(void)
@@ -46,6 +70,8 @@ static void edits_apply(void)
         for (uint32_t i = 0; i < NSLICE; i++)
             if (e->slice[i] < o->len) o->slice[i] = e->slice[i];
         if (e->loop_start < o->len - 16u) o->loop_start = e->loop_start;
+        uint32_t end = cfg.loop_end[s];
+        o->loop_end = end > o->loop_start + 16u && end <= o->len ? end : o->len;
         o->loop = e->loop & 1u;
         o->root = (uint8_t)clamp(e->root, 24, 96);
         o->bars = (uint8_t)clamp(e->bars, 1, 16);
@@ -61,18 +87,26 @@ static int settings_save(void)
         const slot_t *o = &slots[s];
         e->sig = o->sig;
         for (uint32_t i = 0; i < NSLICE; i++) e->slice[i] = o->slice[i];
+        cfg.loop_end[s] = o->loop_end;
         e->loop_start = o->loop_start; e->loop = o->loop; e->root = o->root; e->bars = o->bars; e->rsv = 0;
     }
+    memcpy(cfg.pat, pat, sizeof pat);
     return plat_store_save(OBJ_SETTINGS, &cfg, sizeof cfg);
 }
 
 void app_init(void)
 {
     defaults();
-    if (settings_load() && cfg.p.style < NSTYLE && cfg.p.slot < NSLOT && cfg.p.quant < 4u && cfg.p.glide_mode < 3u
-        && cfg.p.mem_n <= 4u && cfg.p.theme < NTHEME)
+    fx_reset();                                    /* (the pool is not cleared at boot) */
+    const param_t *q = &cfg.p;
+    int ok = settings_load() && q->style < NSTYLE && q->slot < NSLOT && q->quant < 4u && q->glide_mode < 3u
+             && q->mem_n <= 4u && q->theme < NTHEME && q->fx_rate < 4u && q->fx_sweep < 4u && q->pat < NPAT
+             && q->bpm >= 40u && q->bpm <= 220u;
+    for (uint32_t i = 0; ok && i < NPAT; i++) ok = q->steps[i] >= 1u && q->steps[i] <= NSTEP;
+    if (ok) {
         prm = cfg.p;
-    else
+        memcpy(pat, cfg.pat, sizeof pat);
+    } else
         cfg.magic = 0;
     bank_load();
     if (cfg.magic == SET_MAGIC) edits_apply();
@@ -127,6 +161,18 @@ static void chord_learn_end(void)
 static void button(uint32_t b)
 {
     switch (b) {
+    case B_SEL:
+        ui.screen = SCR_MAIN;
+        set_style((prm.style + 1) % NSTYLE);
+        ui.dirty = 1;
+        break;
+    case B_FX: ui.screen = ui.screen == SCR_FX ? SCR_MAIN : SCR_FX; break;
+    case B_SEQ:
+        if (ui.screen == SCR_SEQ) { ui.screen = SCR_MAIN; break; }
+        ui.screen = SCR_SEQ;
+        ui.sq_pending = 0;
+        if (prm.style != ST_CHORD) set_style(ST_CHORD);
+        break;
     case B_PLAY: ev_push(EV_PLAY, 0); break;
     case B_HOME:
         ui.screen = SCR_MAIN;
@@ -139,7 +185,11 @@ static void button(uint32_t b)
         else app_say("SAVE", "FAILED");
         break;
     case B_REC:
-        if (prm.style == ST_NORMAL) { ui.rec = 1; ui.rec_n = 0; }
+        if (ui.screen == SCR_SEQ) {                /* a rest */
+            pat[prm.pat][ui.step].note = 0;
+            ui.step = (uint8_t)((ui.step + 1u) % prm.steps[prm.pat]);
+            ui.dirty = 1;
+        } else if (prm.style == ST_NORMAL) { ui.rec = 1; ui.rec_n = 0; }
         else app_say("REC: NORMAL", "ONLY");
         break;
     case B_OCTDN: case B_OCTUP:
@@ -147,7 +197,6 @@ static void button(uint32_t b)
         { char t[8] = ""; cat_int(t, prm.octave); app_say("OCTAVE", t); }
         ui.dirty = 1;
         break;
-    case B_FX: case B_SEQ: app_say("COMING", "SOON"); break;
     default: break;
     }
 }
@@ -159,6 +208,41 @@ static void encoder(uint32_t k, int32_t d)
     if (ui.screen == SCR_MENU) {
         if (k == EN_SELECT) ui.menu = (uint8_t)clamp(ui.menu + d, 0, NMENU - 1);
         else if (k == EN_K1) menu_turn(ui.menu, d);
+        return;
+    }
+    if (ui.screen == SCR_FX) {
+        if (k == EN_SELECT) ui.fx_sel = (uint8_t)clamp(ui.fx_sel + d, 0, NFX - 1);
+        else if (k == EN_K1) prm.fx_amt[ui.fx_sel] = (uint8_t)clamp(prm.fx_amt[ui.fx_sel] + 5 * d, 0, 100);
+        else if (k == EN_K2) prm.fx_rate = (uint8_t)clamp(prm.fx_rate + d, 0, 3);
+        else if (k == EN_K3) prm.fx_sweep = (uint8_t)clamp(prm.fx_sweep + d, 0, 3);
+        else if (k == EN_K4) { prm.fx_latch = d > 0; if (!prm.fx_latch) ui.fx_latched = 0; }
+        else return;
+        ui.dirty = 1;
+        return;
+    }
+    if (ui.screen == SCR_SEQ) {
+        uint32_t n = prm.steps[prm.pat];
+        if (k == EN_SELECT || k == EN_K1) { ui.step = (uint8_t)clamp(ui.step + d, 0, (int32_t)n - 1); return; }
+        if (k == EN_K2) pat[prm.pat][ui.step].len = (uint8_t)clamp(pat[prm.pat][ui.step].len + d, 0, 7);
+        else if (k == EN_K3) prm.steps[prm.pat] = (uint8_t)clamp((int32_t)n + d, 1, NSTEP);
+        else if (k == EN_K4) prm.pat = (uint8_t)clamp(prm.pat + d, 0, NPAT - 1);
+        else if (k == EN_ALGO) prm.bpm = (uint8_t)clamp(prm.bpm + d, 40, 220);
+        else return;
+        if (ui.step >= prm.steps[prm.pat]) ui.step = (uint8_t)(prm.steps[prm.pat] - 1u);
+        ui.dirty = 1;
+        return;
+    }
+    if (ui.screen == SCR_SLICE && sample_edit()) {
+        if (!s->d || k < EN_K1) return;
+        if (k == EN_K4) s->loop = d > 0;
+        else {
+            if (k != EN_K3) ui.point = k == EN_K2;
+            int32_t move = d * (k == EN_K3 ? 8 : (int32_t)(s->len / 200u) + 1);
+            if (ui.point) s->loop_end = (uint32_t)clamp((int32_t)s->loop_end + move, (int32_t)s->loop_start + 32, (int32_t)s->len);
+            else s->loop_start = (uint32_t)clamp((int32_t)s->loop_start + move, 0, (int32_t)s->loop_end - 32);
+            s->loop = 1;
+        }
+        ui.dirty = 1;
         return;
     }
     if (ui.screen == SCR_SLICE) {
@@ -176,11 +260,7 @@ static void encoder(uint32_t k, int32_t d)
         }
         return;
     }
-    if (k == EN_SELECT) {
-        int32_t v = clamp(prm.style + d, 0, NSTYLE - 1);
-        if (v == prm.style) return;
-        set_style(v);
-    } else if (k == EN_K1) prm.pitch = (int8_t)clamp(prm.pitch + d, -24, 24);
+    if (k == EN_K1) prm.pitch = (int8_t)clamp(prm.pitch + d, -24, 24);
     else if (k == EN_K2) prm.attack = (uint8_t)clamp(prm.attack + 2 * d, 0, 100);
     else if (k == EN_K3) prm.release = (uint8_t)clamp(prm.release + 2 * d, 0, 100);
     else if (k == EN_K4) {
@@ -196,13 +276,39 @@ static void input(void)
     uint32_t keys = plat_keys(), btn = plat_buttons();
     uint32_t kd = keys & ~ui.keys, ku = ui.keys & ~keys, bd = btn & ~ui.btn;
     for (uint32_t k = 0; k < NKEYS; k++) {
-        if (ku >> k & 1u) ev_push(EV_UP, ui.note_of[k]);
+        int w = white_of(NOTE_F3 + (int32_t)k);
+        if (ku >> k & 1u) {
+            if (ui.sent >> k & 1u) ev_push(EV_UP, ui.note_of[k]);
+            ui.sent &= ~(1u << k);
+            if (w >= 0) ui.fx_held &= (uint16_t)~(1u << w);
+        }
         if (!(kd >> k & 1u)) continue;
+        ui.redraw = 1;
+        if (ui.screen == SCR_FX && w >= 0) {       /* a white key: its effect */
+            ui.fx_sel = (uint8_t)w;
+            if (prm.fx_latch) ui.fx_latched ^= (uint16_t)(1u << w);
+            else ui.fx_held |= (uint16_t)(1u << w);
+            continue;
+        }
         int32_t note = NOTE_F3 + (int32_t)k + (prm.style == ST_NORMAL ? 12 * prm.octave : 0);
         ui.note_of[k] = (uint8_t)note;
+        ui.sent |= 1u << k;
         ev_push(EV_DOWN, (uint32_t)note);
-        if (ui.screen == SCR_SLICE && white_of(note) >= 0) ui.sel = (uint8_t)white_of(note);
+        if (ui.screen == SCR_SLICE && w >= 0) ui.sel = (uint8_t)w;
+        if (ui.screen == SCR_SEQ && k != 13u) {    /* (13: HOLD) */
+            if (!ui.sq_pending) ui.sq_minor = ui.sq_major = 0;
+            ui.sq_pending = 1;
+            if (k < 13u) ui.sq_minor = (uint8_t)note; else ui.sq_major = (uint8_t)note;
+        }
         if (ui.rec && ui.rec_n < 4u) ui.rec_notes[ui.rec_n++] = (uint8_t)note;
+    }
+    if (ui.sq_pending && !keys && ui.screen == SCR_SEQ) {   /* all let go: into the step, on to the next */
+        step_t *p = &pat[prm.pat][ui.step];
+        p->note = ui.sq_minor ? ui.sq_minor : ui.sq_major;
+        p->kind = ui.sq_minor && ui.sq_major ? 2 : ui.sq_minor ? 0 : 1;
+        ui.step = (uint8_t)((ui.step + 1u) % prm.steps[prm.pat]);
+        ui.sq_pending = 0;
+        ui.dirty = 1;
         ui.redraw = 1;
     }
     for (uint32_t b = 0; b < NB; b++)
@@ -213,6 +319,8 @@ static void input(void)
         if (d) { encoder(k, d); ui.redraw = 1; }
     }
     if (ku) ui.redraw = 1;
+    if (ui.screen != SCR_FX) ui.fx_held = 0;
+    fx_on = (uint32_t)(ui.fx_held | ui.fx_latched);
     ui.keys = keys;
     ui.btn = btn;
 }
@@ -221,14 +329,19 @@ static void lights(void)
 {
     uint32_t lit = ui.keys, dim = 0, b = 0;
     static const uint8_t WK[16] = PLAT_WHITE_KEYS;
-    if (prm.style == ST_LOOP || ui.screen == SCR_SLICE) {
+    if (ui.screen == SCR_FX) {
+        lit = 0;
+        for (int i = 0; i < 16; i++) { dim |= 1u << WK[i]; if (fx_on >> i & 1u) lit |= 1u << WK[i]; }
+    } else if (prm.style == ST_LOOP || ui.screen == SCR_SLICE) {
         for (int i = 0; i < 16; i++) dim |= 1u << WK[i];
         if (deck.sounding && deck.key < 16) lit |= 1u << WK[deck.key];
     } else if (prm.style == ST_CHORD) {
         dim = 1u << 13;
         if (hold_on) lit |= 1u << 13;
     }
-    if (deck.running) b |= 1u << B_PLAY;
+    if (deck.running || seq.run) b |= 1u << B_PLAY;
+    if (fx_on || ui.screen == SCR_FX) b |= 1u << B_FX;
+    if (ui.screen == SCR_SEQ) b |= 1u << B_SEQ;
     if (ui.dirty) b |= 1u << B_SAVE;
     if (ui.screen == SCR_SLICE) b |= 1u << B_EDIT;
     if (ui.screen == SCR_MENU) b |= 1u << B_GLO;
@@ -245,9 +358,10 @@ void app_frame(void)
     uint32_t now = plat_ms(), moving = deck.sounding, msg = now < ui.msg_until;
     for (int i = 0; i < NVOICE; i++) moving |= vc[i].on;
     uint32_t sig = moving | (uint32_t)hold_on << 1 | (uint32_t)deck.running << 2 | (uint32_t)chord_root_shown << 3
-                   | (uint32_t)deck.key << 11;
+                   | (uint32_t)deck.key << 11 | (uint32_t)seq.at << 17 | (uint32_t)seq.run << 21;
+    sig ^= (uint32_t)pads << 16 ^ fx_on << 8;
     if (ui.redraw || msg != was_msg || sig != last_sig
-        || (moving && ui.screen != SCR_MENU && now - ui.drawn_at >= 40u)) {
+        || (moving && (ui.screen == SCR_MAIN || ui.screen == SCR_SLICE) && now - ui.drawn_at >= 40u)) {
         ui.redraw = 0;
         was_msg = msg;
         last_sig = sig;
@@ -294,7 +408,7 @@ static void bank_on(void)
 
 int app_file_busy(void)
 {
-    if (deck.running) return 1;
+    if (deck.running || seq.run) return 1;
     for (int i = 0; i < NVOICE; i++)
         if (vc[i].on) return 1;
     return 0;
@@ -402,6 +516,14 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "clockpct")) *got = slots[prm.slot].len ? (int)((deck.clk >> 32) * 100 / slots[prm.slot].len) : -1;
     else if (!strcmp(what, "slot")) *got = prm.slot;
     else if (!strcmp(what, "theme")) *got = prm.theme;
+    else if (!strcmp(what, "fx")) *got = (int)fx_on;
+    else if (!strcmp(what, "pads")) *got = pads;
+    else if (!strcmp(what, "seqrun")) *got = seq.run;
+    else if (!strcmp(what, "seqat")) *got = seq.at;
+    else if (!strcmp(what, "screen")) *got = ui.screen;
+    else if (!strcmp(what, "loop")) *got = slots[prm.slot].loop;
+    else if (!strcmp(what, "loopstart")) *got = (int)slots[prm.slot].loop_start;
+    else if (!strcmp(what, "loopend")) *got = (int)slots[prm.slot].loop_end;
     else if (!strcmp(what, "len")) *got = (int)slots[prm.slot].len;
     else if (!strcmp(what, "slice1")) *got = (int)slots[prm.slot].slice[1];
     else if (!strcmp(what, "hold")) *got = hold_on;

@@ -8,6 +8,7 @@
 * { box-sizing: border-box }
 body { margin: 0; padding: 16px; background: var(--lilac); color: var(--ink); font: 700 14px ui-monospace, Menlo, Consolas, monospace }
 main { max-width: 820px; margin: auto }
+h1 small { font-size: 14px; text-shadow: none; color: var(--ink) }
 h1 { margin: 0 0 12px; font-size: 34px; color: var(--cream); text-shadow: 3px 3px 0 var(--blue), 6px 6px 0 var(--ink); letter-spacing: 2px }
 section { background: var(--lilac); border: 3px solid var(--blue); box-shadow: 0 0 0 2px var(--cream); padding: 10px; margin: 0 0 14px }
 button, select, input { font: inherit; color: var(--ink); background: var(--cream); border: 2px solid var(--blue); border-radius: 0; padding: 4px 8px }
@@ -22,7 +23,7 @@ input[type=number] { width: 6em } input.name { width: 10em; text-transform: uppe
 .hide { display: none !important }
 </style>
 <main>
-<h1>&#886;eMig0 S&#1076;MpLe&#1071;</h1>
+<h1>&#886;eMig0 S&#1076;MpLe&#1071; <small>loader 0.3</small></h1>
 <section>
   <div class="row">
     <button id="read">Read from FM-1</button>
@@ -63,14 +64,14 @@ input[type=number] { width: 6em } input.name { width: 10em; text-transform: uppe
     <span id="bpm"></span>
   </div>
   <p class="looponly">LOOP: pick a white key (1 = low F) and click the waveform to set where it starts.</p>
-  <p class="sampleonly">SAMPLE: played chromatically or as chords. With sample loop on, click the waveform to set the loop point.</p>
+  <p class="sampleonly">SAMPLE: played chromatically or as chords. With sample loop on, click the waveform to set where the loop starts, Shift+click where it ends.</p>
   <p>Only load audio you have the right to use.</p>
 </section>
 </main>
 <script type="module">
-import { Companion, findCompanions } from "./companion.js";
-import * as B from "./bank.js";
-import { decodeAIFF } from "./aiff.js";
+import { Companion, findCompanions } from "./companion.js?v=0.3";
+import * as B from "./bank.js?v=0.3";
+import { decodeAIFF } from "./aiff.js?v=0.3";
 
 const $ = (id) => document.getElementById(id);
 const say = (t) => { $("status").textContent = t; };
@@ -122,7 +123,11 @@ function draw() {
     g.fillRect(x, 0, i === key ? 6 : 2, H);
     g.fillText(i + 1, x + 8, 26 + (i % 3) * 26);
   });
-  if (!loops && s.loop) { g.fillStyle = "#fcf6e8"; g.fillRect(s.loopStart * W / s.pcm.length, H - 60, 6, 60); }
+  if (!loops && s.loop) {
+    const a = s.loopStart * W / s.pcm.length, z = (s.loopEnd || s.pcm.length) * W / s.pcm.length;
+    g.fillStyle = "#ff5ca0"; g.fillRect(a, 0, 6, H); g.fillRect(a, 0, z - a, 6);
+    g.fillStyle = "#ff9e18"; g.fillRect(z - 6, 0, 6, H);
+  }
 }
 
 function cut(i) {                                   // the slot from its source file, between "Da" and "A"
@@ -134,7 +139,7 @@ function cut(i) {                                   // the slot from its source 
   const old = slots[i];
   const type = wanted[i] ?? old?.type ?? (pcm.length > 1.5 * B.RATE ? B.LOOP : B.SAMPLE);   // a guess; the menu changes it
   slots[i] = { pcm, type: type || B.LOOP, name: old?.name || src.name, bars: B.guessBars(pcm.length), root: old?.root ?? 60,
-    loop: old?.loop ?? false, loopStart: 0, slices: B.autoSlices(pcm) };
+    loop: old?.loop ?? false, loopStart: 0, loopEnd: pcm.length, slices: B.autoSlices(pcm) };
 }
 
 // a bank from NEMIGO 0.1 has no types: guess them, so that sending it back sets them
@@ -193,7 +198,9 @@ $("wave").onclick = guard(async (e) => {
   if (!s) return;
   const r = $("wave").getBoundingClientRect();
   const at = Math.max(0, Math.min(s.pcm.length - 17, Math.round((e.clientX - r.left) / r.width * s.pcm.length)));
-  if (s.type === B.SAMPLE) s.loopStart = at; else s.slices[key] = at;
+  if (s.type !== B.SAMPLE) s.slices[key] = at;
+  else if (e.shiftKey) s.loopEnd = Math.max(s.loopStart + 32, at + 17);
+  else { s.loopStart = at; if (s.loopEnd < at + 32) s.loopEnd = s.pcm.length; }
 });
 $("name").onchange = guard(async () => { if (slots[cur]) slots[cur].name = $("name").value.toUpperCase(); });
 $("bars").onchange = guard(async () => { if (slots[cur]) slots[cur].bars = Number($("bars").value); });
@@ -209,7 +216,7 @@ $("play").onclick = guard(async () => {
   playing = audio.createBufferSource();
   playing.buffer = buf; playing.loop = true;
   playing.connect(audio.destination);
-  if (s.type === B.SAMPLE && s.loop) playing.loopStart = s.loopStart / B.RATE;
+  if (s.type === B.SAMPLE && s.loop) { playing.loopStart = s.loopStart / B.RATE; playing.loopEnd = (s.loopEnd || s.pcm.length) / B.RATE; }
   else if (s.type === B.SAMPLE) playing.loop = false;
   playing.start(0, s.type === B.SAMPLE ? 0 : s.slices[key] / B.RATE);
 });

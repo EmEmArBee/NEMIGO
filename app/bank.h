@@ -5,7 +5,7 @@
  *   8      32 records of 96 bytes:
  *            +0 u32 offset from the bank's start   +4 u32 samples   +8 u8 bars   +9 u8 root (MIDI note)
  *            +10 u8 loop on   +11 u8 type (1 loop, 2 sample)   +12 u32 loop start   +16 u32 key start[16]
- *            +80 char name[12]
+ *            +80 char name[12]   +92 u32 loop end (0: the sample's end)
  *   3584   the samples: signed 8 bit, mono, 22168 Hz
  * "NMG1" (NEMIGO 0.1: 5 records, samples at 512, no type) is still read.
  * The header is written last, so a transfer cut short leaves an empty bank. */
@@ -26,7 +26,7 @@ typedef struct {
     const int8_t *d;                               /* 0: empty */
     uint32_t len;
     uint32_t slice[NSLICE];                        /* where each white key starts */
-    uint32_t loop_start;
+    uint32_t loop_start, loop_end;
     uint32_t sig;                                  /* the record's digest: edits made on the FM-1 belong to it */
     uint8_t bars, root, loop, type;
     char name[13];
@@ -55,7 +55,7 @@ static void bank_load(void)
         o->d = 0;                                  /* first: the audio interrupt looks at d */
         o->len = 0;
         o->name[0] = 0;
-        o->bars = 1; o->root = 60; o->loop = 0; o->loop_start = 0; o->sig = 0; o->type = SLOT_ANY;
+        o->bars = 1; o->root = 60; o->loop = 0; o->loop_start = 0; o->loop_end = 0; o->sig = 0; o->type = SLOT_ANY;
         for (uint32_t i = 0; i < NSLICE; i++) o->slice[i] = 0;
         if (!total || s >= recs) continue;
         const uint8_t *r = p + 8u + s * BANK_REC;
@@ -70,6 +70,8 @@ static void bank_load(void)
             uint32_t v = nm_rd32(r + 16u + 4u * i);
             o->slice[i] = v < len ? v : 0u;
         }
+        uint32_t end = old ? 0u : nm_rd32(r + 92);
+        o->loop_end = end > o->loop_start + 16u && end <= len ? end : len;
         for (uint32_t i = 0; i < 12u; i++) o->name[i] = (char)r[80u + i];
         o->name[12] = 0;
         uint32_t h = 2166136261u;

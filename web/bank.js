@@ -6,7 +6,7 @@ const MAGIC = 0x32474d4e;                           // "NMG2"
 const OLD = { magic: 0x31474d4e, head: 512, slots: 5 };   // "NMG1", NEMIGO 0.1: still read
 export const LOOP = 1, SAMPLE = 2;                  // a slot's type
 
-export function encodeBank(slots) {                 // slots: up to 32 x (null | {pcm: Int8Array, name, type, bars, root, loop, loopStart, slices})
+export function encodeBank(slots) {                 // slots: up to 32 x (null | {pcm: Int8Array, name, type, bars, root, loop, loopStart, loopEnd, slices})
   const total = HEAD + slots.reduce((n, s) => n + (s ? s.pcm.length : 0), 0);
   if (total > BYTES) throw new Error(`too many samples: ${((total - BYTES) / RATE).toFixed(1)} s over`);
   const out = new Uint8Array(total), v = new DataView(out.buffer);
@@ -21,6 +21,7 @@ export function encodeBank(slots) {                 // slots: up to 32 x (null |
     out[r + 8] = s.bars; out[r + 9] = s.root; out[r + 10] = s.loop ? 1 : 0; out[r + 11] = s.type || 0;
     v.setUint32(r + 12, Math.min(s.loopStart || 0, Math.max(0, len - 17)), true);
     for (let k = 0; k < NSLICE; k++) v.setUint32(r + 16 + 4 * k, Math.min(s.slices[k] || 0, len - 1), true);
+    v.setUint32(r + 92, s.loopEnd > 0 && s.loopEnd <= len ? s.loopEnd : 0, true);
     [...(s.name || "").toUpperCase().slice(0, 12)].forEach((c, k) => { out[r + 80 + k] = c.charCodeAt(0) & 127; });
     out.set(new Uint8Array(s.pcm.buffer, s.pcm.byteOffset, len), off);
     off += len;
@@ -42,7 +43,7 @@ export function decodeBank(b) {
     for (let k = 0; k < 12 && b[r + 80 + k]; k++) name += String.fromCharCode(b[r + 80 + k]);
     slots[i] = {
       pcm: new Int8Array(b.slice(off, off + len).buffer), name, type: b[r + 11], bars: b[r + 8], root: b[r + 9], loop: !!b[r + 10],
-      loopStart: v.getUint32(r + 12, true),
+      loopStart: v.getUint32(r + 12, true), loopEnd: (!old && v.getUint32(r + 92, true)) || len,
       slices: Array.from({ length: NSLICE }, (_, k) => v.getUint32(r + 16 + 4 * k, true)),
     };
   }
