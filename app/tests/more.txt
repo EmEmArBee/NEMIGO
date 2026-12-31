@@ -283,7 +283,10 @@ expect running 1
 tap PLAY
 wait 80
 expect running 0
-# sequencer
+# chord sequencer (SEQ from NORMAL or CHORDS)
+tap SEL
+wait 60
+expect style 1
 tap SEQ
 wait 60
 expect screen 4

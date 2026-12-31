@@ -6,7 +6,8 @@
 #include "ui.h"
 
 /* ---- settings ---- */
-#define SET_MAGIC 0x334D4E53u                      /* "SNM3" */
+#define SET_MAGIC 0x344D4E53u                      /* "SNM4" */
+#define SET_MAGIC3 0x334D4E53u                     /* 0.3's: no LFO, loop sequencer or fades */
 #define SET_MAGIC2 0x324D4E53u                     /* 0.2's: no effects, sequencer or loop ends */
 #define SET_MAGIC1 0x314D4E53u                     /* 0.1's: 5 slots, no theme */
 typedef struct {                                   /* what was changed on the FM-1 for one sample */
@@ -17,18 +18,22 @@ typedef struct {
     uint32_t magic; param_t p; edit_t e[NSLOT];
     uint32_t loop_end[NSLOT];
     step_t pat[NPAT][NSTEP];
+    cell_t lpat[NPAT][NSTEP];
+    uint8_t fade[NSLOT];
 } settings_t;
 static settings_t cfg;
 #define P2 offsetof(param_t, fx_amt)               /* 0.2's param_t: everything before the effects */
 typedef struct { uint32_t magic; uint8_t p[P2 - 1u]; edit_t e[5]; } settings1_t;
 typedef struct { uint32_t magic; uint8_t p[P2]; edit_t e[NSLOT]; } settings2_t;
+#define P3 offsetof(param_t, lfo_wave)             /* 0.3's */
+typedef struct { uint32_t magic; uint8_t p[P3]; edit_t e[NSLOT]; uint32_t loop_end[NSLOT]; step_t pat[NPAT][NSTEP]; } settings3_t;
 _Static_assert(sizeof(settings_t) <= 3840u, "settings: more than one store object holds");
 
 static int settings_load(void)                     /* prm holds the defaults: an old save fills its part */
 {
     int n = plat_store_load(OBJ_SETTINGS, &cfg, sizeof cfg);
     if (n == (int)sizeof cfg && cfg.magic == SET_MAGIC) return 1;
-    static union { settings1_t a; settings2_t b; } o;
+    static union { settings1_t a; settings2_t b; settings3_t c; } o;
     uint32_t np = 0, ne = 0;
     const void *p = 0;
     const edit_t *e = 0;
@@ -38,14 +43,23 @@ static int settings_load(void)                     /* prm holds the defaults: an
     } else if (n == (int)sizeof(settings2_t) && cfg.magic == SET_MAGIC2) {
         memcpy(&o.b, &cfg, sizeof o.b);
         p = o.b.p; np = sizeof o.b.p; e = o.b.e; ne = NSLOT;
+    } else if (n == (int)sizeof(settings3_t) && cfg.magic == SET_MAGIC3) {
+        memcpy(&o.c, &cfg, sizeof o.c);
+        p = o.c.p; np = sizeof o.c.p; e = o.c.e; ne = NSLOT;
     } else
         return 0;
+    int three = cfg.magic == SET_MAGIC3;
     memset(&cfg, 0, sizeof cfg);
     cfg.magic = SET_MAGIC;
     cfg.p = prm;
     memcpy(&cfg.p, p, np);
     memcpy(cfg.e, e, ne * sizeof *e);
     memcpy(cfg.pat, pat, sizeof pat);
+    memcpy(cfg.lpat, lpat, sizeof lpat);
+    if (three) {
+        memcpy(cfg.loop_end, o.c.loop_end, sizeof cfg.loop_end);
+        memcpy(cfg.pat, o.c.pat, sizeof cfg.pat);
+    }
     return 1;
 }
 
@@ -55,10 +69,14 @@ static void defaults(void)
     z.style = ST_LOOP; z.quant = 1; z.glide = 30; z.release = 10; z.poly = 0;
     for (int i = 0; i < NFX; i++) z.fx_amt[i] = 70;
     z.fx_rate = 1; z.fx_sweep = 2; z.bpm = 100;
+    z.lfo_rate = 4; z.lfo_depth = 50;
     for (uint32_t i = 0; i < NPAT; i++) z.steps[i] = 4;
     prm = z;
     for (uint32_t i = 0; i < NPAT; i++)
-        for (uint32_t k = 0; k < NSTEP; k++) pat[i][k] = (step_t){0, 0, 3};
+        for (uint32_t k = 0; k < NSTEP; k++) {
+            pat[i][k] = (step_t){0, 0, 3};
+            lpat[i][k] = (cell_t){(uint8_t)k, 0, 0};  /* the loop as it is */
+        }
 }
 
 static void edits_apply(void)
@@ -75,6 +93,7 @@ static void edits_apply(void)
         o->loop = e->loop & 1u;
         o->root = (uint8_t)clamp(e->root, 24, 96);
         o->bars = (uint8_t)clamp(e->bars, 1, 16);
+        o->fade = cfg.fade[s] <= 100u ? cfg.fade[s] : 0;
     }
 }
 
@@ -88,9 +107,11 @@ static int settings_save(void)
         e->sig = o->sig;
         for (uint32_t i = 0; i < NSLICE; i++) e->slice[i] = o->slice[i];
         cfg.loop_end[s] = o->loop_end;
+        cfg.fade[s] = o->fade;
         e->loop_start = o->loop_start; e->loop = o->loop; e->root = o->root; e->bars = o->bars; e->rsv = 0;
     }
     memcpy(cfg.pat, pat, sizeof pat);
+    memcpy(cfg.lpat, lpat, sizeof lpat);
     return plat_store_save(OBJ_SETTINGS, &cfg, sizeof cfg);
 }
 
@@ -101,11 +122,13 @@ void app_init(void)
     const param_t *q = &cfg.p;
     int ok = settings_load() && q->style < NSTYLE && q->slot < NSLOT && q->quant < 4u && q->glide_mode < 3u
              && q->mem_n <= 4u && q->theme < NTHEME && q->fx_rate < 4u && q->fx_sweep < 4u && q->pat < NPAT
-             && q->bpm >= 40u && q->bpm <= 220u;
+             && q->bpm >= 40u && q->bpm <= 220u && q->lfo_wave < 6u && q->lfo_rate < NLFO_RATE && q->lfo_depth <= 100u
+             && q->lfo_dest < 3u && q->lpat < NPAT;
     for (uint32_t i = 0; ok && i < NPAT; i++) ok = q->steps[i] >= 1u && q->steps[i] <= NSTEP;
     if (ok) {
         prm = cfg.p;
         memcpy(pat, cfg.pat, sizeof pat);
+        memcpy(lpat, cfg.lpat, sizeof lpat);
     } else
         cfg.magic = 0;
     bank_load();
@@ -167,25 +190,31 @@ static void button(uint32_t b)
         ui.dirty = 1;
         break;
     case B_FX: ui.screen = ui.screen == SCR_FX ? SCR_MAIN : SCR_FX; break;
+    case B_LFO: ui.screen = ui.screen == SCR_LFO ? SCR_MAIN : SCR_LFO; break;
     case B_SEQ:
-        if (ui.screen == SCR_SEQ) { ui.screen = SCR_MAIN; break; }
+        if (ui.screen == SCR_SEQ || ui.screen == SCR_LSEQ) { ui.screen = SCR_MAIN; break; }
+        if (prm.style == ST_LOOP) { ui.screen = SCR_LSEQ; break; }   /* loops: the slices; else the chords */
         ui.screen = SCR_SEQ;
         ui.sq_pending = 0;
         if (prm.style != ST_CHORD) set_style(ST_CHORD);
         break;
     case B_PLAY: ev_push(EV_PLAY, 0); break;
-    case B_HOME:
-        ui.screen = SCR_MAIN;
-
+    case B_HOME: ui.screen = SCR_MAIN; break;
+    case B_EDIT:
+        if (ui.screen != SCR_SLICE) { ui.screen = SCR_SLICE; ui.page = 0; }
+        else if (sample_edit() && !ui.page) ui.page = 1;
+        else ui.screen = SCR_MAIN;
         break;
-    case B_EDIT: ui.screen = ui.screen == SCR_SLICE ? SCR_MAIN : SCR_SLICE; break;
     case B_GLO: ui.screen = ui.screen == SCR_MENU ? SCR_MAIN : SCR_MENU; break;
     case B_SAVE:
         if (settings_save() == 0) { ui.dirty = 0; app_say("SAVED", ""); }
         else app_say("SAVE", "FAILED");
         break;
     case B_REC:
-        if (ui.screen == SCR_SEQ) {                /* a rest */
+        if (ui.screen == SCR_LSEQ) {
+            prm.lseq_on = !prm.lseq_on;
+            ui.dirty = 1;
+        } else if (ui.screen == SCR_SEQ) {                /* a rest */
             pat[prm.pat][ui.step].note = 0;
             ui.step = (uint8_t)((ui.step + 1u) % prm.steps[prm.pat]);
             ui.dirty = 1;
@@ -232,15 +261,53 @@ static void encoder(uint32_t k, int32_t d)
         ui.dirty = 1;
         return;
     }
+    if (ui.screen == SCR_LFO) {
+        if (k == EN_K1) prm.lfo_wave = (uint8_t)clamp(prm.lfo_wave + d, 0, 5);
+        else if (k == EN_K2) prm.lfo_rate = (uint8_t)clamp(prm.lfo_rate + d, 0, NLFO_RATE - 1);
+        else if (k == EN_K3) prm.lfo_depth = (uint8_t)clamp(prm.lfo_depth + 5 * d, 0, 100);
+        else if (k == EN_K4) prm.lfo_dest = (uint8_t)clamp(prm.lfo_dest + d, 0, 2);
+        else return;
+        ui.dirty = 1;
+        return;
+    }
+    if (ui.screen == SCR_LSEQ) {
+        if (k == EN_SELECT || k == EN_K1) { ui.cell = (uint8_t)clamp(ui.cell + d, 0, NSTEP - 1); return; }
+        cell_t *c = &lpat[prm.lpat][ui.cell];
+        if (k == EN_ALGO) prm.lpat = (uint8_t)clamp(prm.lpat + d, 0, NPAT - 1);
+        else {
+            if (k == EN_K2) c->slice = (uint8_t)clamp(c->slice + d, 0, CELL_REST);
+            else if (k == EN_K3) c->rev = d > 0;
+            else if (k == EN_K4) c->pitch = (int8_t)clamp(c->pitch + d, -24, 24);
+            else return;
+            prm.lseq_on = 1;                       /* a cell changed: the sequencer is wanted */
+        }
+        ui.dirty = 1;
+        return;
+    }
     if (ui.screen == SCR_SLICE && sample_edit()) {
         if (!s->d || k < EN_K1) return;
-        if (k == EN_K4) s->loop = d > 0;
-        else {
-            if (k != EN_K3) ui.point = k == EN_K2;
-            int32_t move = d * (k == EN_K3 ? 8 : (int32_t)(s->len / 200u) + 1);
-            if (ui.point) s->loop_end = (uint32_t)clamp((int32_t)s->loop_end + move, (int32_t)s->loop_start + 32, (int32_t)s->len);
-            else s->loop_start = (uint32_t)clamp((int32_t)s->loop_start + move, 0, (int32_t)s->loop_end - 32);
-            s->loop = 1;
+        int32_t dir = d > 0 ? 1 : -1, big = d * ((int32_t)(s->len / 200u) + 1);
+        if (!ui.page) {
+            if (k == EN_K1) { ui.point = 0; set_point(s, 0, (int32_t)s->loop_start + big, dir); s->loop = 1; }
+            else if (k == EN_K2) { ui.point = 1; set_point(s, 1, (int32_t)s->loop_end + big, dir); s->loop = 1; }
+            else if (k == EN_K3) s->fade = (uint8_t)clamp(s->fade + 5 * d, 0, 100);
+            else s->loop = d > 0;
+        } else {
+            if (k == EN_K1) {
+                int32_t at = (int32_t)(ui.point ? s->loop_end : s->loop_start);
+                for (int32_t n = d * dir; n; n--) {           /* a sample, or under AUTOLOOP a crossing, per click */
+                    set_point(s, ui.point, at + dir, dir);
+                    at = (int32_t)(ui.point ? s->loop_end : s->loop_start);
+                }
+                s->loop = 1;
+            } else if (k == EN_K2) {
+                prm.autoloop = d > 0;
+                if (prm.autoloop) {
+                    set_point(s, 0, (int32_t)s->loop_start, 0);
+                    set_point(s, 1, (int32_t)s->loop_end, 0);
+                }
+            } else if (k == EN_K3) ui.point = d > 0;
+            else return;
         }
         ui.dirty = 1;
         return;
@@ -290,6 +357,7 @@ static void input(void)
             else ui.fx_held |= (uint16_t)(1u << w);
             continue;
         }
+        if (ui.screen == SCR_LSEQ && w >= 0) { ui.cell = (uint8_t)w; continue; }   /* a white key: its cell */
         int32_t note = NOTE_F3 + (int32_t)k + (prm.style == ST_NORMAL ? 12 * prm.octave : 0);
         ui.note_of[k] = (uint8_t)note;
         ui.sent |= 1u << k;
@@ -319,6 +387,8 @@ static void input(void)
         if (d) { encoder(k, d); ui.redraw = 1; }
     }
     if (ku) ui.redraw = 1;
+    if (ui.screen == SCR_LSEQ && prm.style != ST_LOOP) ui.screen = SCR_MAIN;
+    loop_play = ui.screen == SCR_SLICE && sample_edit();
     if (ui.screen != SCR_FX) ui.fx_held = 0;
     fx_on = (uint32_t)(ui.fx_held | ui.fx_latched);
     ui.keys = keys;
@@ -332,6 +402,10 @@ static void lights(void)
     if (ui.screen == SCR_FX) {
         lit = 0;
         for (int i = 0; i < 16; i++) { dim |= 1u << WK[i]; if (fx_on >> i & 1u) lit |= 1u << WK[i]; }
+    } else if (ui.screen == SCR_LSEQ) {
+        lit = ui.keys | 1u << WK[ui.cell];
+        for (int i = 0; i < 16; i++) dim |= 1u << WK[i];
+        if (prm.lseq_on && deck.running) lit |= 1u << WK[lsq.at];
     } else if (prm.style == ST_LOOP || ui.screen == SCR_SLICE) {
         for (int i = 0; i < 16; i++) dim |= 1u << WK[i];
         if (deck.sounding && deck.key < 16) lit |= 1u << WK[deck.key];
@@ -341,7 +415,8 @@ static void lights(void)
     }
     if (deck.running || seq.run) b |= 1u << B_PLAY;
     if (fx_on || ui.screen == SCR_FX) b |= 1u << B_FX;
-    if (ui.screen == SCR_SEQ) b |= 1u << B_SEQ;
+    if (ui.screen == SCR_SEQ || ui.screen == SCR_LSEQ) b |= 1u << B_SEQ;
+    if (ui.screen == SCR_LFO || prm.lfo_dest) b |= 1u << B_LFO;
     if (ui.dirty) b |= 1u << B_SAVE;
     if (ui.screen == SCR_SLICE) b |= 1u << B_EDIT;
     if (ui.screen == SCR_MENU) b |= 1u << B_GLO;
@@ -360,6 +435,7 @@ void app_frame(void)
     uint32_t sig = moving | (uint32_t)hold_on << 1 | (uint32_t)deck.running << 2 | (uint32_t)chord_root_shown << 3
                    | (uint32_t)deck.key << 11 | (uint32_t)seq.at << 17 | (uint32_t)seq.run << 21;
     sig ^= (uint32_t)pads << 16 ^ fx_on << 8;
+    if (ui.screen == SCR_LSEQ) sig ^= (uint32_t)lsq.at << 24;
     if (ui.redraw || msg != was_msg || sig != last_sig
         || (moving && (ui.screen == SCR_MAIN || ui.screen == SCR_SLICE) && now - ui.drawn_at >= 40u)) {
         ui.redraw = 0;
@@ -529,6 +605,16 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "hold")) *got = hold_on;
     else if (!strcmp(what, "mem")) *got = prm.mem_n;
     else if (!strcmp(what, "style")) *got = prm.style;
+    else if (!strcmp(what, "page")) *got = ui.page;
+    else if (!strcmp(what, "fade")) *got = slots[prm.slot].fade;
+    else if (!strcmp(what, "auto")) *got = prm.autoloop;
+    else if (!strcmp(what, "seamless")) *got = rising(&slots[prm.slot], (int32_t)slots[prm.slot].loop_start)
+                                             && rising(&slots[prm.slot], (int32_t)slots[prm.slot].loop_end);
+    else if (!strcmp(what, "lfo")) *got = prm.lfo_dest;
+    else if (!strcmp(what, "lseq")) *got = prm.lseq_on;
+    else if (!strcmp(what, "cell")) *got = ui.cell;
+    else if (!strcmp(what, "cellslice")) *got = lpat[prm.lpat][ui.cell].slice;
+    else if (!strcmp(what, "cellat")) *got = lsq.at;
     else return 0;
     return 1;
 }

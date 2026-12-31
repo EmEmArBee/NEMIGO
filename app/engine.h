@@ -8,6 +8,9 @@
 #define SEQ_KEY 0xFEu                              /* voices the sequencer holds */
 #define NPAT 4u
 #define NSTEP 16u
+#define CELL_HOLD 16u                              /* the loop sequencer: a slice 0..15, or these */
+#define CELL_REST 17u
+#define NLFO_RATE 20u
 
 enum { ST_LOOP, ST_NORMAL, ST_CHORD, NSTYLE };
 enum { GL_OFF, GL_PORTA, GL_LEGATO };
@@ -23,11 +26,18 @@ typedef struct {
     uint8_t theme;                                 /* the screen's colours */
     uint8_t fx_amt[16], fx_rate, fx_sweep, fx_latch;
     uint8_t pat, bpm, steps[NPAT];                 /* the chord sequencer */
+    uint8_t lfo_wave, lfo_rate, lfo_depth, lfo_dest;   /* dest: off, volume, pitch */
+    uint8_t autoloop, lseq_on, lpat;
 } param_t;
 static param_t prm;
 
 typedef struct { uint8_t note, kind, len; } step_t;  /* note 0: a rest; kind: min, maj, pwr7; len: SEQ_BEATS[] */
 static step_t pat[NPAT][NSTEP];
+typedef struct { uint8_t slice, rev; int8_t pitch; } cell_t;
+static cell_t lpat[NPAT][NSTEP];                   /* the loop sequencer: a bar of sixteenths */
+static struct { uint32_t q; uint8_t at, rev, was; int8_t pitch; } lsq;
+static struct { float ph, last, hold, gain; } lfo;
+static volatile uint8_t loop_play;                 /* LOOP EDIT is open: the keys play the loop alone */
 static const uint8_t SEQ_BEATS[8] = {1, 2, 3, 4, 6, 8, 12, 16};
 static struct { uint8_t run, at, sounding; int32_t left; } seq;
 static volatile uint32_t fx_on;                    /* set by the main loop */
@@ -53,6 +63,7 @@ typedef struct {
     float env, fade;                               /* fade > 0: dying, by that much a sample */
     float level;                                   /* quieter the bigger the chord */
     uint8_t on, gate, note, order;                 /* note: the key that holds it (GATE_KEY: the chord's) */
+    uint8_t lp;                                    /* LOOP EDIT's: loops whatever the slot says */
 } voice_t;
 static voice_t vc[NVOICE];
 
@@ -192,7 +203,7 @@ static void group_start(const slot_t *s, const float *semi, int n, uint8_t owner
         v->semi = from; v->target = semi[k];
         v->env = 0; v->fade = 0;
         v->level = LEVEL[n - 1];
-        v->note = owner; v->order = (uint8_t)k; v->gate = 1; v->on = 1;
+        v->note = owner; v->order = (uint8_t)k; v->gate = 1; v->on = 1; v->lp = 0;
     }
     for (int k = 0; k < 4; k++) glide_from[k] = semi[k < n ? k : n - 1];
     have_from = 1;
@@ -241,6 +252,24 @@ static void normal_key(const slot_t *s, int note, int down)
     }
     int legato = !prm.poly && (back || (prm.glide_mode == GL_LEGATO && any_other_held(note)));
     group_start(s, semi, n, (uint8_t)note, legato);
+}
+
+static void loop_key(const slot_t *s, int note, int down)
+{
+    if (!down) {
+        for (int i = 0; i < NVOICE; i++)
+            if (vc[i].note == note) vc[i].gate = 0;
+        return;
+    }
+    for (int i = 0; i < NVOICE; i++)               /* one at a time */
+        if (vc[i].on) { vc[i].gate = 0; vc[i].fade = 1.0f / 220.0f; }
+    int v = voice_free();
+    float semi = (float)(note - s->root);
+    vc[v].pos = (uint64_t)s->loop_start << 32;
+    vc[v].semi = vc[v].target = semi;
+    vc[v].env = 0; vc[v].fade = 0; vc[v].level = 0.9f;
+    vc[v].end = s->loop_end; vc[v].loop_start = s->loop_start;
+    vc[v].note = (uint8_t)note; vc[v].order = 0; vc[v].gate = 1; vc[v].on = 1; vc[v].lp = 1;
 }
 
 static void chord_start(const slot_t *s, int root, int kind, uint8_t owner, int legato)
@@ -354,6 +383,9 @@ static void on_key(int note, int down)
     if (note < 0 || note > 127) return;
     held[note] = (uint8_t)down;
     if (!s->d) return;
+    if (loop_play) { loop_key(s, note, down); return; }
+    for (int i = 0; !down && i < NVOICE; i++)      /* a key let go after leaving LOOP EDIT */
+        if (vc[i].lp && vc[i].note == note) vc[i].gate = 0;
     if (prm.style == ST_LOOP) {
         int p = black_of(note);
         if (p >= 0) pad_key(s, p, down);
@@ -381,6 +413,7 @@ static void events(void)
             } else if (s->d) {
                 deck.start = 0; deck.end = s->len; deck.pos = deck.clk = 0; deck.env = 0; deck.genv = 0;
                 deck.key = 16; deck.pend = -1; deck.running = deck.sounding = 1;
+                lsq.q = 0xFFFFFFFFu;
             }
         }
     }
@@ -410,8 +443,52 @@ static uint64_t step_of(float semi)
 
 static float out_gain, fx_beat;
 
+/* ---- the LFO ---- */
+static const float LFO_BEATS[8] = {16.0f, 8.0f, 4.0f, 2.0f, 1.0f, 0.5f, 0.25f, 0.125f};   /* 4 bars .. 1/32 */
+static const float LFO_HZ[NLFO_RATE - 8u] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, 16.0f, 20.0f};
+
+static float lfo_shape(uint32_t wave, float p)      /* -1..1: sine, square, saw, inverted saw, triangle, random */
+{
+    switch (wave) {
+    case 0: { float x = 2.0f * p - 1.0f; return -4.0f * x * (1.0f - (x < 0 ? -x : x)); }
+    case 1: return p < 0.5f ? 1.0f : -1.0f;
+    case 2: return 2.0f * p - 1.0f;
+    case 3: return 1.0f - 2.0f * p;
+    case 4: return p < 0.5f ? 4.0f * p - 1.0f : 3.0f - 4.0f * p;
+    default: return lfo.hold;
+    }
+}
+
+static float lfo_run(float beat, uint32_t n)       /* once a block */
+{
+    float p;
+    if (prm.lfo_rate < 8u) p = frac(beat / LFO_BEATS[prm.lfo_rate]);
+    else p = lfo.ph = frac(lfo.ph + LFO_HZ[prm.lfo_rate - 8u] * (float)n * (1.0f / 44100.0f));
+    if (p < lfo.last - 0.5f || lfo.last < 0) lfo.hold = (float)(fx_rand() & 1023u) * (2.0f / 1023.0f) - 1.0f;
+    lfo.last = p;
+    return lfo_shape(prm.lfo_wave, p);
+}
+
+/* ---- the loop sequencer: a cell starts ---- */
+static void lseq_cell(const slot_t *s, uint32_t at, uint32_t six)
+{
+    const cell_t *c = &lpat[prm.lpat][at];
+    lsq.at = (uint8_t)at;
+    if (c->slice == CELL_HOLD) return;
+    if (deck.sounding) { deck.gpos = deck.pos; deck.genv = deck.env; }
+    if (c->slice >= NSLICE) { deck.sounding = 0; deck.key = 16; return; }
+    uint32_t len = six;
+    for (uint32_t k = at + 1u; k < NSTEP && lpat[prm.lpat][k].slice == CELL_HOLD; k++) len += six;
+    uint32_t a = s->slice[c->slice], z = a + len > s->len ? s->len : a + len;
+    lsq.rev = c->rev; lsq.pitch = c->pitch;
+    deck.pos = (uint64_t)(c->rev ? z - 1u : a) << 32;
+    deck.start = 0; deck.end = s->len; deck.env = 0; deck.sounding = 1; deck.key = c->slice;
+}
+
 static float tempo_now(const slot_t *s)            /* the effects' beat: the sequencer's, a loop's, else the set one */
 {
+    if (deck.running && s->d)                      /* the loop's own clock, as it is: the grid must not drift off it */
+        return (float)s->bars * 240.0f * (float)SRC_RATE / (float)s->len * fm_exp2f((float)prm.pitch * (1.0f / 12.0f));
     float b = (float)prm.bpm;
     if (!seq.run && s->d && s->type != SLOT_SAMPLE)
         b = (float)s->bars * 240.0f * (float)SRC_RATE / (float)s->len * fm_exp2f((float)prm.pitch * (1.0f / 12.0f));
@@ -427,6 +504,10 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
     events();
     const slot_t *s = &slots[prm.slot];
     for (uint32_t i = 0; i < n; i++) mix[i] = 0;
+    if (deck.running && s->len) fx_beat = (float)(uint32_t)(deck.clk >> 32) / (float)s->len * (float)s->bars * 4.0f;
+    float wave = prm.lfo_dest ? lfo_run(fx_beat, n) : 0.0f, deep = (float)prm.lfo_depth * 0.01f;
+    float bend = prm.lfo_dest == 2u ? wave * deep * deep * 12.0f : 0.0f;
+    float vol = prm.lfo_dest == 1u ? 1.0f - deep * (0.5f - 0.5f * wave) : 1.0f;
     if (engine_mute || !s->d) {   /* (the tails of the effects still play out) */
         silence();
     } else {
@@ -439,9 +520,12 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
             voice_t *v = &vc[k];
             if (!v->on) continue;
             v->semi += (v->target - v->semi) * gl;
-            uint64_t step = step_of(v->semi + (float)prm.pitch);
-            v->end = s->loop ? s->loop_end : s->len;           /* the loop points can move under a held note */
-            v->loop_start = s->loop ? s->loop_start : v->end;
+            uint64_t step = step_of(v->semi + (float)prm.pitch + bend);
+            int loops = s->loop || v->lp;
+            v->end = loops ? s->loop_end : s->len;             /* the loop points can move under a held note */
+            v->loop_start = loops ? s->loop_start : v->end;
+            /* the crossfade: the last `fade` samples give way to the first ones, then it goes on after those */
+            uint32_t fade = loops ? (s->loop_end - s->loop_start) / 2u * s->fade / 100u : 0u;
             for (uint32_t i = 0; i < n; i++) {
                 if (v->fade > 0) v->env -= v->fade;
                 else if (!v->gate) v->env -= rel;
@@ -450,29 +534,53 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
                 if (v->env <= 0.0f && (!v->gate || v->fade > 0)) { v->on = 0; break; }
                 if ((uint32_t)(v->pos >> 32) >= v->end) {
                     if (v->loop_start >= v->end) { v->on = 0; break; }
-                    v->pos -= (uint64_t)(v->end - v->loop_start) << 32;
-                    if ((uint32_t)(v->pos >> 32) >= v->end) v->pos = (uint64_t)v->loop_start << 32;
+                    v->pos -= (uint64_t)(v->end - v->loop_start - fade) << 32;
+                    if ((uint32_t)(v->pos >> 32) >= v->end) v->pos = (uint64_t)(v->loop_start + fade) << 32;
                 }
-                mix[i] += read_at(s, v->pos, v->loop_start) * v->env * v->level;
+                float a = read_at(s, v->pos, v->loop_start);
+                uint32_t here = (uint32_t)(v->pos >> 32);
+                if (fade && here >= v->end - fade) {
+                    uint32_t off = here - (v->end - fade);
+                    float t = (float)off / (float)fade;
+                    a += (read_at(s, (uint64_t)(v->loop_start + off) << 32 | (uint32_t)v->pos, v->loop_start) - a) * t;
+                    a *= 1.0f + 0.83f * t * (1.0f - t);   /* between equal gain and equal power: no hole in the middle */
+                }
+                mix[i] += a * v->env * v->level;
                 v->pos += step;
             }
         }
         if (deck.running || deck.genv > 0) {
-            uint64_t step = step_of((float)prm.pitch);
+            uint64_t step = step_of((float)prm.pitch);       /* the clock's: the LFO leaves the time alone */
             uint64_t len = (uint64_t)s->len << 32;
+            uint32_t six = s->len / ((uint32_t)s->bars * 16u);
+            if (!six) six = 1;
+            int sq = prm.lseq_on && deck.note == 0xFF;       /* (a white key held takes over) */
+            if (!prm.lseq_on && lsq.was && deck.running) deck_whole(s);
+            lsq.was = prm.lseq_on;
+            uint64_t play = step_of((float)prm.pitch + bend);
+            uint64_t cgo = step_of((float)prm.pitch + (float)lsq.pitch + bend);
             uint32_t grid = s->len / ((uint32_t)s->bars * 16u);        /* a sixteenth */
             if (!grid) grid = 1;
             if (prm.quant > 1) grid <<= prm.quant - 1;                 /* 1/8, 1/4 */
             for (uint32_t i = 0; i < n; i++) {
                 if (deck.genv > 0) {
                     if ((uint32_t)(deck.gpos >> 32) < s->len) mix[i] += read_at(s, deck.gpos, 0) * deck.genv;
-                    deck.gpos += step;
+                    deck.gpos += play;
                     deck.genv -= 1.0f / 128.0f;
                 }
                 if (!deck.running) continue;
+                if (sq) {
+                    uint32_t q = (uint32_t)(deck.clk >> 32) / six;
+                    if (q != lsq.q) {
+                        lsq.q = q;
+                        lseq_cell(s, q % NSTEP, six);
+                        cgo = step_of((float)prm.pitch + (float)lsq.pitch + bend);
+                    }
+                    if ((uint32_t)(deck.pos >> 32) >= s->len) deck.sounding = 0;
+                }
                 if (deck.sounding) {
                     uint32_t p = pads;
-                    if ((uint32_t)(deck.pos >> 32) >= deck.end) {
+                    if (!sq && (uint32_t)(deck.pos >> 32) >= deck.end) {
                         if (prm.slice_only && deck.start) deck.pos = (uint64_t)deck.start << 32;
                         else if (prm.slice_only && deck.end < s->len) deck.pos = (uint64_t)deck.start << 32;
                         else { deck.pos = deck.clk; deck.key = 16; }   /* the sample's end: the loop, in time */
@@ -484,7 +592,7 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
                         if (here >= pd.roll_at + pd.roll_len || here < pd.roll_at) deck.pos = (uint64_t)pd.roll_at << 32;
                     }
                     mix[i] += read_at(s, deck.pos, deck.start) * deck.env;
-                    uint64_t go = step;
+                    uint64_t go = sq ? cgo : play;
                     if (p >> PAD_HALF & 1u) go >>= 1;
                     if (p >> PAD_STOP & 1u) {
                         if (pd.speed > 0.0f) pd.speed -= 1.0f / 22050.0f;
@@ -492,7 +600,10 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
                         go = (uint64_t)(uint32_t)((float)(uint32_t)(go >> 16) * pd.speed) << 16;
                         deck.env = pd.speed < 0.2f ? pd.speed * 5.0f : deck.env;
                     }
-                    if (p >> PAD_REV & 1u) deck.pos = deck.pos >= go ? deck.pos - go : (uint64_t)(s->len - 1u) << 32;
+                    int back = (int)(p >> PAD_REV & 1u) ^ (sq ? lsq.rev : 0);
+                    if (back && deck.pos >= go) deck.pos -= go;
+                    else if (back && sq) deck.sounding = 0;
+                    else if (back) deck.pos = (uint64_t)(s->len - 1u) << 32;
                     else deck.pos += go;
                     if (p >> PAD_RANDOM & 1u) {
                         uint32_t st = (uint32_t)(deck.clk >> 32) / grid;
@@ -509,7 +620,6 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
         }
     }
     float per = tempo_now(s) * (1.0f / 2646000.0f);
-    if (deck.running && s->len) fx_beat = (float)(uint32_t)(deck.clk >> 32) / (float)s->len * (float)s->bars * 4.0f;
     uint32_t p = pads;                             /* GATE, FILTER, DUB and GLITCH work on the sound */
     if (p >> PAD_GATE & 1u)
         for (uint32_t i = 0; i < n; i++)
@@ -532,6 +642,11 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
             mix[i] += echo * 0.7f;
         }
     }
+    if (prm.lfo_dest == 1u || lfo.gain < 0.999f)   /* the LFO on the volume, without steps */
+        for (uint32_t i = 0; i < n; i++) {
+            lfo.gain += (vol - lfo.gain) * 0.02f;
+            mix[i] *= lfo.gain;
+        }
     uint32_t on = fx_on | (p >> PAD_GLITCH & 1u ? 1u << FX_GLITCH : 0u);
     fx_run(mix, side, n, on, fx_beat, per);
     fx_beat += (float)n * per;

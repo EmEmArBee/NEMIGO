@@ -28,7 +28,7 @@ typedef struct {
     uint32_t slice[NSLICE];                        /* where each white key starts */
     uint32_t loop_start, loop_end;
     uint32_t sig;                                  /* the record's digest: edits made on the FM-1 belong to it */
-    uint8_t bars, root, loop, type;
+    uint8_t bars, root, loop, type, fade;           /* fade: the loop's crossfade, 0..100 % of half of it */
     char name[13];
 } slot_t;
 
@@ -55,7 +55,7 @@ static void bank_load(void)
         o->d = 0;                                  /* first: the audio interrupt looks at d */
         o->len = 0;
         o->name[0] = 0;
-        o->bars = 1; o->root = 60; o->loop = 0; o->loop_start = 0; o->loop_end = 0; o->sig = 0; o->type = SLOT_ANY;
+        o->bars = 1; o->root = 60; o->loop = 0; o->fade = 0; o->loop_start = 0; o->loop_end = 0; o->sig = 0; o->type = SLOT_ANY;
         for (uint32_t i = 0; i < NSLICE; i++) o->slice[i] = 0;
         if (!total || s >= recs) continue;
         const uint8_t *r = p + 8u + s * BANK_REC;

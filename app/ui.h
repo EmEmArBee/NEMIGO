@@ -41,7 +41,7 @@ static const theme_t THEME[NTHEME] = {
 };
 #define TH (&THEME[prm.theme < NTHEME ? prm.theme : 0])
 
-enum { SCR_MAIN, SCR_SLICE, SCR_MENU, SCR_FX, SCR_SEQ };
+enum { SCR_MAIN, SCR_SLICE, SCR_MENU, SCR_FX, SCR_SEQ, SCR_LFO, SCR_LSEQ };
 static struct {
     uint32_t keys, btn;
     uint8_t screen, redraw, menu, sel, rec, rec_n, dirty;
@@ -55,6 +55,7 @@ static struct {
     uint16_t fx_held, fx_latched;
     uint8_t fx_sel, step, point;                   /* point: the loop point FINE moves (0 start, 1 end) */
     uint8_t sq_pending, sq_minor, sq_major;        /* the chord being written into a step */
+    uint8_t page, cell;                            /* LOOP EDIT's page; the loop sequencer's cell */
 } ui;
 
 /* ---- small text tools ---- */
@@ -124,6 +125,37 @@ static int sample_edit(void)                       /* EDIT shows loop points, no
 {
     const slot_t *s = &slots[prm.slot];
     return s->type == SLOT_SAMPLE || (s->type == SLOT_ANY && prm.style != ST_LOOP);
+}
+
+/* ---- the loop points ---- */
+#define ZC_REACH 4000                              /* AUTOLOOP looks this far (0.18 s) */
+static int rising(const slot_t *s, int32_t i)      /* the wave crosses zero upwards just before sample i */
+{
+    return i > 0 && i < (int32_t)s->len && s->d[i - 1] < 0 && s->d[i] >= 0;
+}
+
+/* the crossing nearest to `at` inside lo..hi: dir 0 looks both ways, else only that way. -1: none */
+static int32_t crossing(const slot_t *s, int32_t at, int32_t dir, int32_t lo, int32_t hi)
+{
+    for (int32_t k = 0; k <= ZC_REACH; k++) {
+        if (dir >= 0 && at + k >= lo && at + k <= hi && rising(s, at + k)) return at + k;
+        if (dir <= 0 && at - k >= lo && at - k <= hi && rising(s, at - k)) return at - k;
+    }
+    return -1;
+}
+
+/* move the start (0) or the end (1) to `to`; under AUTOLOOP it lands on a rising crossing, so that both ends match */
+static void set_point(slot_t *s, int end, int32_t to, int32_t dir)
+{
+    int32_t lo = end ? (int32_t)s->loop_start + 32 : 0, hi = end ? (int32_t)s->len : (int32_t)s->loop_end - 32;
+    if (hi < lo) return;
+    to = clamp(to, lo, hi);
+    if (prm.autoloop) {
+        to = crossing(s, to, dir, lo, hi);
+        if (to < 0) return;
+    }
+    if (end) s->loop_end = (uint32_t)to;
+    else s->loop_start = (uint32_t)to;
 }
 
 static void set_style(int32_t v)
@@ -251,6 +283,10 @@ static void draw_wave(int32_t y, int32_t h)
         box(a, y + 4, 2, h - 8, TH->cursor);
         box(b - 1, y + 4, 2, h - 8, TH->slice);
         box(a, y + 4, b - a, 2, TH->cursor);
+        if (s->fade) {                             /* the crossfade: dashes over the loop's tail */
+            uint32_t n = (s->loop_end - s->loop_start) / 2u * s->fade / 100u;
+            for (int32_t x = wave_x(s->loop_end - n); x < b - 1; x += 4) box(x, y + h - 6, 2, 2, TH->slice);
+        }
         if (ui.screen == SCR_SLICE) {
             box(a, y + 4, 9, 9, TH->cursor); txt(a + 2, y + 5, "S", 1, TH->wave_bg);
             box(b - 9, y + h - 13, 9, 9, TH->slice); txt(b - 7, y + h - 12, "E", 1, TH->wave_bg);
@@ -341,6 +377,7 @@ static void draw_main(void)
     }
     box(0, 99, 240, 17, TH->strip);
     txt(6, 104, t, 1, TH->strip_text);
+    if (prm.lfo_dest) txt(168, 104, "LFO", 1, TH->cursor);
     txt(204, 104, deck.running ? "PLAY" : "STOP", 1, deck.running ? TH->cursor : TH->dim);
     cv_blit(0, 0);
     /* lower half: rows 116..239 */
@@ -353,15 +390,16 @@ static void draw_main(void)
     cv_blit(0, 116);
 }
 
-static void draw_points(void)                      /* EDIT on a sample: where it loops */
+static void draw_points(void)                      /* EDIT on a sample: where it loops, two pages */
 {
     char v[4][8] = {"", "", "", ""}, t[40] = "";
-    static const char *const KN[4] = {"START", "END", "FINE", "LOOP"};
+    static const char *const KN[2][4] = {{"START", "END", "FADE", "LOOP"}, {"FINE", "AUTOLOOP", "POINT", "-"}};
     const slot_t *s = &slots[prm.slot];
     top = 0;
     cv_begin(240, 56, TH->bg);
     box(0, 0, 240, 32, TH->acc);
-    txt_mid(0, 240, 9, "LOOP EDIT", 2, TH->on_acc);
+    txt(8, 9, "LOOP EDIT", 2, TH->on_acc);
+    txt(232 - width8("2/2", 2), 9, ui.page ? "2/2" : "1/2", 2, TH->on_acc);
     draw_slot_bar(34);
     cv_blit(0, 0);
     top = 56;
@@ -374,13 +412,120 @@ static void draw_points(void)                      /* EDIT on a sample: where it
         cat_int(t, (int32_t)(s->loop_start * 1000u / SRC_RATE)); cat(t, " - ");
         cat_int(t, (int32_t)(s->loop_end * 1000u / SRC_RATE)); cat(t, " MS");
         txt(4, 200, t, 1, TH->text);
-        cat_int(v[0], (int32_t)(s->loop_start * 100u / s->len)); cat(v[0], "%");
-        cat_int(v[1], (int32_t)(s->loop_end * 100u / s->len)); cat(v[1], "%");
     }
-    txt(236 - width8(ui.point ? "FINE: END" : "FINE: START", 1), 200, ui.point ? "FINE: END" : "FINE: START", 1, TH->text);
-    cat(v[2], "<>"); cat(v[3], s->loop ? "ON" : "OFF");
+    const char *r = !ui.page ? "EDIT: PAGE 2" : prm.autoloop ? "SEAMLESS ON" : "EDIT: CLOSE";
+    txt(236 - width8(r, 1), 200, r, 1, TH->text);
+    if (!ui.page) {
+        if (s->len) {
+            cat_int(v[0], (int32_t)(s->loop_start * 100u / s->len)); cat(v[0], "%");
+            cat_int(v[1], (int32_t)(s->loop_end * 100u / s->len)); cat(v[1], "%");
+        }
+        cat_int(v[2], s->fade); cat(v[3], s->loop ? "ON" : "OFF");
+    } else {
+        cat(v[0], "<>"); cat(v[1], prm.autoloop ? "ON" : "OFF"); cat(v[2], ui.point ? "END" : "START");
+    }
+    draw_cells(209, KN[ui.page], v);
+    cv_blit(0, 200);
+}
+
+/* ---- the LFO ---- */
+static const char *const WAVE_N[6] = {"SINE", "SQUARE", "SAW", "INV SAW", "TRIANGLE", "RANDOM"};
+static const char *const DEST_N[3] = {"OFF", "VOLUME", "PITCH"};
+static const char *const LRATE_N[NLFO_RATE] = {"4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32",
+    "0.1HZ", ".25HZ", "0.5HZ", "1HZ", "2HZ", "3HZ", "4HZ", "6HZ", "8HZ", "12HZ", "16HZ", "20HZ"};
+
+static void draw_lfo(void)
+{
+    static const int8_t RND[8] = {20, -70, 90, -15, 55, -95, 5, -40};
+    static const char *const KN[4] = {"WAVE", "SPEED", "DEPTH", "DEST"};
+    static const char *const SHORT_W[6] = {"SINE", "SQR", "SAW", "ISAW", "TRI", "RND"};
+    static const char *const SHORT_D[3] = {"OFF", "VOL", "PITCH"};
+    char v[4][8] = {"", "", "", ""}, t[40] = "";
+    top = 0;
+    cv_begin(240, 56, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt_mid(0, 240, 9, "LFO", 2, TH->on_acc);
+    cat(t, WAVE_N[prm.lfo_wave]); cat(t, "  >  "); cat(t, DEST_N[prm.lfo_dest]);
+    txt_mid(0, 240, 38, t, 2, TH->text);
+    cv_blit(0, 0);
+    top = 56;
+    cv_begin(240, 144, TH->bg);
+    ui_box(0, 56, 240, 144, TH->wave_bg);
+    int32_t mid = 128, amp = 4 + (int32_t)prm.lfo_depth * 58 / 100, was = 0;
+    box(4, mid, 232, 1, TH->slice);
+    for (int32_t x = 0; x < 232; x++) {            /* two turns */
+        float p = (float)(x % 116) / 116.0f;
+        float w = prm.lfo_wave == 5u ? (float)RND[x / 29] * 0.01f : lfo_shape(prm.lfo_wave, p);
+        int32_t y = mid - (int32_t)(w * (float)amp);
+        if (!x) was = y;
+        box(4 + x, y < was ? y : was, 2, (y < was ? was - y : y - was) + 2, prm.lfo_dest ? TH->wave : TH->slice);
+        was = y;
+    }
+    cv_blit(0, 56);
+    top = 200;
+    cv_begin(240, 40, TH->bg);
+    txt(4, 200, prm.lfo_rate < 8u ? "SYNCED TO THE BPM" : "FREE RUNNING", 1, TH->text);
+    cat(v[0], SHORT_W[prm.lfo_wave]); cat(v[1], LRATE_N[prm.lfo_rate]);
+    cat_int(v[2], prm.lfo_depth); cat(v[3], SHORT_D[prm.lfo_dest]);
     draw_cells(209, KN, v);
     cv_blit(0, 200);
+}
+
+/* ---- the loop sequencer: a bar of sixteenths ---- */
+static void cell_text(const cell_t *c, char *t)
+{
+    t[0] = 0;
+    if (c->slice == CELL_HOLD) cat(t, "->");
+    else if (c->slice == CELL_REST) cat(t, "--");
+    else cat_int(t, c->slice + 1);
+}
+
+static void draw_lseq_row(int i)
+{
+    int x = (i % 4) * 60, y = 36 + (i / 4) * 43;
+    const cell_t *c = &lpat[prm.lpat][i];
+    int playing = prm.lseq_on && deck.running && lsq.at == i, cur = ui.cell == i;
+    char t[12];
+    if (cur) box(x, y, 60, 42, TH->cursor);
+    box(x + 2, y + 2, 56, 38, playing ? TH->acc : TH->wave_bg);
+    uint16_t col = playing ? TH->on_acc : TH->wave;
+    cell_text(c, t);
+    txt_mid(x, 60, y + 9, t, 2, col);
+    if (c->slice >= NSLICE) return;
+    t[0] = 0;
+    if (c->rev) cat(t, "REV");
+    if (c->pitch) {
+        if (c->rev) cat(t, " ");
+        if (c->pitch > 0) cat(t, "+");
+        cat_int(t, c->pitch);
+    }
+    txt_mid(x, 60, y + 28, t, 1, col);
+}
+
+static void draw_lseq(void)
+{
+    char v[4][8] = {"", "", "", ""}, t[32] = "";
+    static const char *const KN[4] = {"CELL", "SLICE", "DIR", "PITCH"};
+    const cell_t *c = &lpat[prm.lpat][ui.cell];
+    top = 0;
+    cv_begin(240, 120, TH->bg);
+    box(0, 0, 240, 32, TH->acc);
+    txt(8, 9, "LOOP SEQ", 2, TH->on_acc);
+    cat(t, "PATTERN "); cat_int(t, prm.lpat + 1); cat(t, prm.lseq_on ? "  ON" : "  OFF");
+    txt(232 - width8(t, 1), 12, t, 1, TH->on_acc);
+    for (int i = 0; i < 8; i++) draw_lseq_row(i);
+    cv_blit(0, 0);
+    top = 120;
+    cv_begin(240, 120, TH->bg);
+    for (int i = 4; i < 16; i++) draw_lseq_row(i);
+    cat_int(v[0], ui.cell + 1);
+    if (c->slice == CELL_HOLD) cat(v[1], "HOLD");
+    else if (c->slice == CELL_REST) cat(v[1], "REST");
+    else cat_int(v[1], c->slice + 1);
+    cat(v[2], c->rev ? "REV" : "FWD");
+    cat_int(v[3], c->pitch);
+    draw_cells(209, KN, v);
+    cv_blit(0, 120);
 }
 
 static void draw_fx(void)
@@ -514,6 +659,8 @@ static void draw(void)
     if (ui.screen == SCR_MENU) draw_menu();
     else if (ui.screen == SCR_FX) draw_fx();
     else if (ui.screen == SCR_SEQ) draw_seq();
+    else if (ui.screen == SCR_LFO) draw_lfo();
+    else if (ui.screen == SCR_LSEQ) draw_lseq();
     else if (ui.screen == SCR_SLICE && sample_edit()) draw_points();
     else if (ui.screen == SCR_SLICE) draw_slice();
     else draw_main();
@@ -533,6 +680,6 @@ void app_splash(void)
     box(36, 120, 168, 26, TH->acc);
     txt_mid(36, 168, 123, LOGO_SUB, 3, TH->on_acc);
     floppy(105, 160);
-    txt_mid(0, 240, 214, "BY DRAG0N - 0.3", 1, TH->text);
+    txt_mid(0, 240, 214, "BY DRAG0N - 0.4", 1, TH->text);
     cv_blit(0, 120);
 }

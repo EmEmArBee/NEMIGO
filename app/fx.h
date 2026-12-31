@@ -4,11 +4,12 @@
 enum { FX_DIVE, FX_RISE, FX_RADIO, FX_CRUSH, FX_LOFI, FX_DIST, FX_RING, FX_CHOP, FX_GATE, FX_DUCK, FX_PAN, FX_BOOM,
        FX_JET, FX_METAL, FX_GLITCH, FX_SHIMMER, NFX };
 
-#define HIST_N 16384u                              /* the last 0.37 s: CHOP, GLITCH, JET */
+#define RING_N 32768u                              /* the last 1.49 s at half the rate: CHOP, GLITCH */
+#define JET_N 512u
 #define DUB_N 32768u
 #define SHIM_N 4096u
 #define GRAIN 2048.0f
-static int16_t hist[HIST_N] PLAT_POOL, dubline[DUB_N] PLAT_POOL;
+static int16_t ring[RING_N] PLAT_POOL, jet[JET_N] PLAT_POOL, dubline[DUB_N] PLAT_POOL;
 static int16_t metal[256] PLAT_POOL;
 static float comb0[1116] PLAT_POOL, comb1[1188] PLAT_POOL, comb2[1277] PLAT_POOL, comb3[1356] PLAT_POOL;
 static float ap0[556] PLAT_POOL, ap1[441] PLAT_POOL, shim[SHIM_N] PLAT_POOL;
@@ -18,15 +19,17 @@ static struct {
     float lp_dive, lp_rise, rad_lp, rad_hp, boom, held, ring;
     uint32_t hold_n, mw, dub_lp_w;
     float dive_t, rise_t;                          /* the sweeps, 0..1 */
-    uint32_t chop_at, chop_len, chop_i;
-    uint32_t gl_at, gl_len, gl_i, gl_mode, gl_step;
+    uint32_t rw, st, since, bound, locked, lk_at, lk_len;  /* the grid: CHOP's frozen step */
+    float odd;
+    uint32_t gl_at, gl_len, gl_mode;
     float damp[4], sh_in, sh_out, sh_oct, grain, dc;
     uint32_t ci[4], ai[2], si, half, tail;
 } fx;
 
 static void fx_reset(void)
 {
-    for (uint32_t i = 0; i < HIST_N; i++) hist[i] = 0;
+    for (uint32_t i = 0; i < RING_N; i++) ring[i] = 0;
+    for (uint32_t i = 0; i < JET_N; i++) jet[i] = 0;
     for (uint32_t i = 0; i < DUB_N; i++) dubline[i] = 0;
     for (uint32_t i = 0; i < 256u; i++) metal[i] = 0;
     for (uint32_t i = 0; i < 1116u; i++) comb0[i] = 0;
@@ -39,11 +42,13 @@ static void fx_reset(void)
     uint32_t *p = (uint32_t *)&fx;
     for (uint32_t i = 0; i < sizeof fx / 4u; i++) p[i] = 0;
     fx.seed = 0x1234567u;
+    fx.st = 0xFFFFFFFFu;
 }
 
 static uint32_t fx_rand(void) { fx.seed ^= fx.seed << 13; fx.seed ^= fx.seed >> 17; fx.seed ^= fx.seed << 5; return fx.seed; }
 static int16_t fx_s16(float x) { float v = x * 64.0f; return (int16_t)(v > 32767.0f ? 32767.0f : v < -32767.0f ? -32767.0f : v); }
-static float hist_at(uint32_t at) { return (float)hist[at & (HIST_N - 1u)] * (1.0f / 64.0f); }
+static float ring_at(uint32_t at) { return (float)ring[at & (RING_N - 1u)] * (1.0f / 64.0f); }
+static float jet_at(uint32_t at) { return (float)jet[at & (JET_N - 1u)] * (1.0f / 64.0f); }
 static float frac(float x) { return x - (float)(int32_t)x; }
 
 static float comb_run(float *buf, uint32_t len, uint32_t *i, float *damp, float in, float back)
@@ -102,40 +107,46 @@ static void fx_run(float *mix, float *side, uint32_t n, uint32_t on, float beat,
     float div = (float)(1u << prm.fx_rate);        /* steps a beat */
     float spb = 1.0f / per;                        /* samples a beat */
     float sweep = 1.0f / (spb * (float)(1u << prm.fx_sweep));   /* 1, 2, 4, 8 beats */
-    uint32_t step_len = (uint32_t)(spb / div);
-    if (step_len >= HIST_N) step_len = HIST_N - 1u;
-    if (step_len < 64u) step_len = 64u;
+    float cdiv = div;                              /* CHOP, GLITCH: a long step is halved until it fits, on the grid */
+    while (spb / cdiv > 32000.0f) cdiv *= 2.0f;
+    uint32_t half = (uint32_t)(spb / cdiv * 0.5f);   /* a step, in the ring's samples */
+    if (half < 64u) half = 64u;
     if (pressed >> FX_DIVE & 1u) { fx.dive_t = 0; fx.lp_dive = 0; }
     if (pressed >> FX_RISE & 1u) { fx.rise_t = 0; fx.lp_rise = 0; }
-    if (pressed >> FX_CHOP & 1u) { fx.chop_len = step_len; fx.chop_at = fx.w - step_len; fx.chop_i = 0; }
-    if (pressed >> FX_GLITCH & 1u) { fx.gl_step = 0xFFFFFFFFu; }
+    if (!(on >> FX_CHOP & 1u)) fx.locked = 0;
+    else if (pressed >> FX_CHOP & 1u && frac(beat * cdiv) < 0.2f) {   /* pressed on the step: the one just gone */
+        fx.locked = 1; fx.lk_len = half; fx.lk_at = fx.bound - half;
+    }
+    if (pressed >> FX_GLITCH & 1u) fx.gl_mode = 0;
     if (on >> FX_SHIMMER & 1u) fx.tail = 44100u * 5u;
     for (uint32_t i = 0; i < n; i++) {
         float x = mix[i], b = beat + (float)i * per, ph = frac(b * div);
         side[i] = 0;
-        hist[fx.w & (HIST_N - 1u)] = fx_s16(x);
-        if (on >> FX_CHOP & 1u) {
-            x = x * (1.0f - a[FX_CHOP]) + hist_at(fx.chop_at + fx.chop_i) * a[FX_CHOP];
-            if (++fx.chop_i >= fx.chop_len) fx.chop_i = 0;
+        uint32_t st = (uint32_t)(b * cdiv);
+        if (st != fx.st) {                         /* a new step of the grid */
+            fx.st = st;
+            fx.since = 0;
+            fx.bound = fx.rw;
+            if (on >> FX_CHOP & 1u && !fx.locked) { fx.locked = 1; fx.lk_len = half; fx.lk_at = fx.rw - half; }
+            fx.gl_mode = on >> FX_GLITCH & 1u && (fx_rand() & 127u) < (uint32_t)prm.fx_amt[FX_GLITCH] ? 1u + fx_rand() % 3u : 0u;
+            fx.gl_len = half >> (fx.gl_mode == 1u ? 1 : fx.gl_mode == 2u ? 2 : 0);
+            fx.gl_at = fx.rw - fx.gl_len;
         }
-        if (on >> FX_GLITCH & 1u) {                /* every step: play on, stutter a half or a quarter, or run back */
-            uint32_t st = (uint32_t)(b * div);
-            if (st != fx.gl_step) {
-                fx.gl_step = st;
-                fx.gl_mode = (fx_rand() & 127u) < (uint32_t)prm.fx_amt[FX_GLITCH] ? 1u + fx_rand() % 3u : 0u;
-                fx.gl_len = step_len >> (fx.gl_mode == 1u ? 1 : fx.gl_mode == 2u ? 2 : 0);
-                fx.gl_at = fx.w - fx.gl_len;
-                fx.gl_i = 0;
-            }
-            if (fx.gl_mode) {
-                x = hist_at(fx.gl_mode == 3u ? fx.gl_at + fx.gl_len - 1u - fx.gl_i : fx.gl_at + fx.gl_i);
-                if (++fx.gl_i >= fx.gl_len) fx.gl_i = 0;
-            }
+        if (!fx.locked) {                          /* (frozen while CHOP repeats it) */
+            if (fx.w & 1u) ring[fx.rw++ & (RING_N - 1u)] = fx_s16((fx.odd + x) * 0.5f);
+            else fx.odd = x;
         }
+        jet[fx.w & (JET_N - 1u)] = fx_s16(x);
+        if (fx.locked) x = x * (1.0f - a[FX_CHOP]) + ring_at(fx.lk_at + (fx.since >> 1) % fx.lk_len) * a[FX_CHOP];
+        if (on >> FX_GLITCH & 1u && fx.gl_mode) {   /* this step: stutter a half or a quarter, or run back */
+            uint32_t i2 = (fx.since >> 1) % fx.gl_len;
+            x = ring_at(fx.gl_at + (fx.gl_mode == 3u ? fx.gl_len - 1u - i2 : i2));
+        }
+        fx.since++;
         if (on >> FX_JET & 1u) {
             float d = 8.0f + 200.0f * (0.5f + 0.5f * (frac(b * 0.125f) < 0.5f ? 4.0f * frac(b * 0.125f) - 1.0f : 3.0f - 4.0f * frac(b * 0.125f)));
             uint32_t di = (uint32_t)d;
-            float f = d - (float)di, y = hist_at(fx.w - di) * (1.0f - f) + hist_at(fx.w - di - 1u) * f;
+            float f = d - (float)di, y = jet_at(fx.w - di) * (1.0f - f) + jet_at(fx.w - di - 1u) * f;
             x = (x + y * a[FX_JET]) * 0.75f;
         }
         fx.w++;
