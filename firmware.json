@@ -5,7 +5,7 @@
   "author": "drag0n",
   "license": "MPL-2.0",
   "tagline": "8 bit sampler",
-  "description": "A lo-fi 8 bit sampler: five samples, sliced loops, chords on one key.",
+  "description": "A lo-fi 8 bit sampler: up to 32 samples, sliced loops, chords on one key.",
   "tags": ["sampler"],
   "install": "https://github.com/EmEmArBee/NEMIGO/releases",
   "source": "https://github.com/EmEmArBee/NEMIGO",
@@ -15,5 +15,5 @@
     "flash": ["856014", "B36014"],
     "features": ["usb-audio-in", "usb-audio-out", "screen-reader", "companion"]
   },
-  "credits": "Costruito su fm1-base."
+  "credits": "Built on fm1-base."
 }
